@@ -85,6 +85,20 @@ func inWindow(h, from, to int) bool {
 	return h >= from || h < to
 }
 
+// onNow reports whether automatic work may start something at this moment.
+func onNow(s store.Settings, now time.Time) bool {
+	return inWindow(now.Hour(), s.From, s.To) || now.Before(s.RunUntil)
+}
+
+// nextStart is when the normal hours next begin.
+func nextStart(now time.Time, from int) time.Time {
+	t := time.Date(now.Year(), now.Month(), now.Day(), from, 0, 0, 0, now.Location())
+	if !t.After(now) {
+		t = t.AddDate(0, 0, 1)
+	}
+	return t
+}
+
 // workOnce does the next useful thing, if there is one.
 func (a *App) workOnce() {
 	select {
@@ -113,7 +127,7 @@ func (a *App) workOnce() {
 		next = &waiting[0]
 	case !s.Auto:
 		idle("Ready. Pick something to convert")
-	case !inWindow(time.Now().Hour(), s.From, s.To):
+	case !onNow(s, time.Now()):
 		idle(fmt.Sprintf("Automatic work starts at %02d:00", s.From))
 	case a.reviewCount() >= 10:
 		idle("10 films are waiting for your OK")
@@ -125,6 +139,12 @@ func (a *App) workOnce() {
 		c := a.candidates()
 		if len(c) == 0 {
 			idle("Nothing left to convert")
+			for _, r := range a.rows() {
+				if (r.Action == media.Convert || r.Action == media.Tidy) && !r.Settled && r.JobID == 0 {
+					idle(fmt.Sprintf("Nothing's ready yet. New arrivals are left alone for %d days", s.SettleDays))
+					break
+				}
+			}
 			break
 		}
 		j, err := a.Add(c[0].Path, false)

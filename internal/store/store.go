@@ -49,6 +49,8 @@ type Settings struct {
 	Paused     bool   `json:"paused"`
 	// Protect keeps our custom format in Radarr and Sonarr.
 	Protect bool `json:"protect"`
+	// Start now: automatic work ignores its hours until then.
+	RunUntil time.Time `json:"runUntil"`
 
 	EnglishOnly bool `json:"englishOnly"` // keep only English sound and subtitles
 	DeleteNow   bool `json:"deleteNow"`   // delete originals once the new file is in and seen

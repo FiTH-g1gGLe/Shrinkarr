@@ -354,6 +354,8 @@ func (a *App) hHome(w http.ResponseWriter, r *http.Request) {
 			warn++
 		}
 	}
+	s := a.Store.Settings()
+	early := s.Auto && !inWindow(time.Now().Hour(), s.From, s.To)
 	next := a.candidates()
 	n := len(next)
 	if n > 6 {
@@ -366,7 +368,8 @@ func (a *App) hHome(w http.ResponseWriter, r *http.Request) {
 	live, scan := a.live, a.scan
 	a.mu.Unlock()
 	out := map[string]any{"files": len(rows), "total": total, "could": could, "actions": acts, "kinds": ks, "noDolby": noDolby, "noEnglish": noEnglish, "noSubs": noSubs, "saved": saved, "held": held,
-		"done": done, "review": review, "warnings": warn, "next": next, "nextCount": n, "live": live, "scan": scan, "paused": a.Store.Settings().Paused, "auto": a.Store.Settings().Auto}
+		"done": done, "review": review, "warnings": warn, "next": next, "nextCount": n, "live": live, "scan": scan, "paused": s.Paused, "auto": s.Auto,
+		"canStart": early && !onNow(s, time.Now()), "startedEarly": early && onNow(s, time.Now()), "from": s.From}
 	if live.JobID != 0 {
 		out["job"] = a.Store.Job(live.JobID)
 	}
@@ -1036,6 +1039,30 @@ func (a *App) hProtection(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, 200, map[string]any{"on": a.Store.Settings().Protect, "apps": out, "format": arr.FormatName, "score": arr.FormatScore})
+}
+
+// hRun starts automatic work now, whatever its hours say, or goes back to them.
+func (a *App) hRun(w http.ResponseWriter, r *http.Request) {
+	var b struct{ On bool }
+	if err := readJSON(r, &b); err != nil {
+		fail(w, err)
+		return
+	}
+	if err := a.set(func(s *store.Settings) error {
+		if b.On && !s.Auto {
+			return userErr("Turn on Convert automatically in Settings first.")
+		}
+		s.RunUntil = time.Time{}
+		if b.On {
+			s.RunUntil, s.Paused = nextStart(time.Now(), s.From), false
+		}
+		return nil
+	}); err != nil {
+		fail(w, err)
+		return
+	}
+	a.poke()
+	ok(w)
 }
 
 func (a *App) hProtect(w http.ResponseWriter, r *http.Request) {

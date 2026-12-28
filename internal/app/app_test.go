@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -519,5 +520,39 @@ func TestSideSubs(t *testing.T) {
 		if sideSubs("/x/Film (2020).mkv", []string{n}) != want {
 			t.Error(n)
 		}
+	}
+}
+
+func TestStartNow(t *testing.T) {
+	r := newRig(t, ".mkv")
+	h := time.Now().Hour()
+	call := func(on string) int {
+		w := httptest.NewRecorder()
+		r.a.hRun(w, httptest.NewRequest("POST", "/api/v1/run", strings.NewReader(`{"on":`+on+`}`)))
+		r.a.wg.Wait()
+		return w.Code
+	}
+	r.a.set(func(s *store.Settings) error { s.From, s.To, s.SettleDays = (h+3)%24, (h+4)%24, 0; return nil })
+	if call("true") == 200 {
+		t.Fatal("started with automatic mode off")
+	}
+	r.a.set(func(s *store.Settings) error { s.Auto = true; return nil })
+	r.a.workOnce()
+	if n := len(r.a.jobs(func(*store.Job) bool { return true })); n != 0 {
+		t.Fatal("started outside its hours")
+	}
+	if c := call("true"); c != 200 {
+		t.Fatal(c)
+	}
+	if l := r.a.jobs(func(*store.Job) bool { return true }); len(l) != 1 || l[0].Manual {
+		t.Fatalf("didn't start: %+v", l)
+	}
+	s := r.a.Store.Settings()
+	if !onNow(s, time.Now()) || onNow(s, s.RunUntil.Add(2*time.Hour)) || s.RunUntil.Hour() != s.From {
+		t.Fatalf("wrong hours: %v", s.RunUntil)
+	}
+	call("false")
+	if onNow(r.a.Store.Settings(), time.Now()) {
+		t.Fatal("didn't go back to normal hours")
 	}
 }

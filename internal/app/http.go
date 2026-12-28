@@ -42,6 +42,7 @@ func (a *App) Handler(static fs.FS) http.Handler {
 	own("GET /api/v1/jobs/{id}/picture/{name}", a.hPicture)
 	own("POST /api/v1/jobs/{id}/{action}", a.hJobAction)
 	own("POST /api/v1/pause", a.hPause)
+	own("POST /api/v1/run", a.hRun)
 	own("GET /api/v1/settings", a.hSettings)
 	own("PUT /api/v1/settings/{part}", a.hSave)
 	own("POST /api/v1/settings/{app}/test", a.hTest)
