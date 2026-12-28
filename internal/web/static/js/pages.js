@@ -45,7 +45,7 @@ function pageHome(main) {
     const head = h.saved > 0 ? [sz(h.saved), `saved so far, from ${plural(h.done, "title")}`] : h.files ? ["About " + sz(h.could), "could be saved. That's a rough guess until files are tested"] : ["Let's have a look", "Scan your library to see what's worth shrinking"];
     box.innerHTML = `
       <div class="homehead"><div><div class="bignum">${esc(head[0])}</div><p class="muted">${esc(head[1])}</p>${left ? `<p class="small dim">${esc(left)}</p>` : ""}</div>
-        <div class="row">${go ? `<button class="btn ${go[0]}" id="main">${go[1]} ${go[2]}</button>` : ""}<button class="btn" id="scan">${I.refresh} ${s.running ? "Stop scan" : "Scan library"}</button></div></div>
+        <div class="row">${go ? `<button class="btn ${go[0]}" id="gobtn">${go[1]} ${go[2]}</button>` : ""}<button class="btn" id="scan">${I.refresh} ${s.running ? "Stop scan" : "Scan library"}</button></div></div>
       ${h.problems ? `<a class="glass callout trouble" href="#/history?show=problems">${I.warn}<span><strong>${plural(h.problems, "title")} had a problem</strong><span class="small muted">See what went wrong, and try again</span></span>${I.chev}</a>` : ""}
       ${s.warnings && s.warnings.length ? `<div class="notice warn">${s.warnings.map(esc).join("<br>")}</div>` : ""}
       ${h.review ? `<a class="glass callout" href="#/queue">${I.hand}<span><strong>${plural(h.review, "title is", "titles are")} waiting for your OK</strong><span class="small muted">Compare before and after, then swap them in</span></span>${I.chev}</a>` : ""}
@@ -58,7 +58,7 @@ function pageHome(main) {
       <div class="twocol"><section><h2>What it's made of</h2><div class="glass rows">${h.kinds.slice(0, 7).map((k) => `<div><span>${esc(k.name)}</span><span class="dim">${nf(k.count)} · ${sz(k.size)}</span></div>`).join("")}<div><span>No English sound</span><a href="#/library?show=noenglish">${nf(h.noEnglish)}</a></div><div><span>No English subtitles</span><a href="#/library?show=nosubs">${nf(h.noSubs)}</a></div><div><span>No track that suits TV speakers</span><a href="#/library?show=dolby">${nf(h.noDolby)}</a></div><div><span>Originals being kept</span><span class="dim">${sz(h.held)}</span></div></div></section>
       <section><h2>Next in line</h2><div class="glass rows">${h.next.length ? h.next.map((n) => `<div><span class="ell">${nameOf(n)}</span><span class="dim">about ${sz(n.saving)}</span></div>`).join("") + (h.nextCount > h.next.length ? `<div><a href="#/library?show=todo">See all ${nf(h.nextCount)}</a><span></span></div>` : "") : `<div><span class="muted">There's nothing to do right now.</span></div>`}</div></section></div>` : ""}`;
     act(qs("#scan"), "One moment…", async () => { await api("/scan", { method: s.running ? "DELETE" : "POST", body: s.running ? undefined : {} }); last = ""; setTimeout(draw, 300); });
-    act(qs("#main"), "One moment…", async () => { await go[3](); last = ""; setTimeout(draw, 600); });
+    act(qs("#gobtn", box), "One moment…", async () => { await go[3](); last = ""; setTimeout(draw, 600); });
     act(qs("#norun"), "One moment…", async () => { await api("/run", { method: "POST", body: { on: false } }); toast("Back to your normal hours. Anything under way will finish", "ok"); last = ""; setTimeout(draw, 600); });
   };
   every(draw, 2000);
