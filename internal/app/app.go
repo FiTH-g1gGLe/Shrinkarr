@@ -47,6 +47,8 @@ type App struct {
 	stopJob  context.CancelFunc
 	retry    map[int]time.Time // jobs that had to wait, and when to look again
 	notified map[int]time.Time
+	blocked  blocked
+	updSoon  bool   // update as soon as nothing's running
 	intel    string // "" = not tested, "ok", or what went wrong
 	scan     ScanStatus
 	stopScan context.CancelFunc
@@ -58,15 +60,17 @@ type App struct {
 
 // Live is what the worker is doing this second.
 type Live struct {
-	JobID    int     `json:"jobId"`
-	Stage    string  `json:"stage"`
-	Progress float64 `json:"progress"`
-	Left     float64 `json:"left"`     // seconds
-	Holding  string  `json:"holding"`  // why it's paused
-	Idle     string  `json:"idle"`     // why nothing is running
-	Watching int     `json:"watching"` // Plex streams right now
-	started  time.Time
+	JobID    int       `json:"jobId"`
+	Stage    string    `json:"stage"`
+	Progress float64   `json:"progress"`
+	Left     float64   `json:"left"`     // seconds
+	Holding  string    `json:"holding"`  // why it's paused
+	Idle     string    `json:"idle"`     // why nothing is running
+	Watching int       `json:"watching"` // Plex streams right now
+	started  time.Time // this step
+	begun    time.Time // the whole job
 	pausedAt time.Time
+	lost     time.Duration // time spent paused
 }
 
 // UserError is shown to the person as it is.
@@ -88,7 +92,9 @@ func (a *App) Start() error {
 	if err := a.recover(); err != nil {
 		return err
 	}
+	a.sweep()
 	a.testIntel()
+	a.every(10*time.Minute, func() { a.summary(time.Now()) })
 	a.every(5*time.Second, a.workOnce)
 	a.every(20*time.Second, a.tidy)
 	a.every(10*time.Second, a.watch)

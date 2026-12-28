@@ -45,7 +45,7 @@ function route() {
   const parts = path.split("/").filter(Boolean), page = parts[0] || "home";
   qsa(".nav a.item").forEach((a) => a.classList.toggle("active", a.dataset.page === page));
   const main = qs("main"), p = new URLSearchParams(query || "");
-  ({ home: () => pageHome(main), library: () => pageLibrary(main, p), queue: () => pageQueue(main), history: () => pageHistory(main), settings: () => pageSettings(main, parts[1] || "general") }[page] || (() => pageHome(main)))();
+  ({ home: () => pageHome(main), library: () => pageLibrary(main, p), queue: () => pageQueue(main), history: () => pageHistory(main, p), settings: () => pageSettings(main, parts[1] || "general") }[page] || (() => pageHome(main)))();
 }
 
 const setBadge = (n) => { const b = qs("#qbadge"); if (b) { b.hidden = !n; b.textContent = n; b.title = "Waiting for your OK"; } };

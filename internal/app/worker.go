@@ -19,55 +19,96 @@ import (
 func itoa(n int) string { return strconv.Itoa(n) }
 
 // waitErr means "not now": the job goes back in the queue and tries later.
-type waitErr struct{ msg string }
+// all means nothing else could start either, such as when Plex is offline.
+type waitErr struct {
+	msg string
+	all bool
+}
 
 func (e *waitErr) Error() string       { return e.msg }
-func waitFor(f string, v ...any) error { return &waitErr{fmt.Sprintf(f, v...)} }
+func waitFor(f string, v ...any) error { return &waitErr{fmt.Sprintf(f, v...), false} }
+func waitAll(f string, v ...any) error { return &waitErr{fmt.Sprintf(f, v...), true} }
+
+// blocked is why automatic work can't start anything for the moment.
+type blocked struct {
+	why   string
+	until time.Time
+}
 
 func (a *App) setLive(fn func(*Live)) { a.mu.Lock(); defer a.mu.Unlock(); fn(&a.live) }
 
-// Add puts a file in the queue.
+// jobErr says why a file can't go in the queue, or nil.
+func jobErr(f Row) error {
+	switch {
+	case f.Info.Err != "":
+		return userErr("That file can't be read, so it can't be converted.")
+	case f.JobID != 0:
+		return userErr("That's already in the queue.")
+	case f.Never:
+		return userErr("You said never touch this one. Allow it again first.")
+	case f.Action == media.Tidy: // only tracks go, so it doesn't matter what the picture is
+	case f.Info.HDR != "" || f.Info.Interlaced || f.Info.Ours || media.Res(f.Info.Width, f.Info.Height) == "4K":
+		return userErr(f.Reason + ".")
+	}
+	return nil
+}
+
+func newJob(f Row, manual bool) *store.Job {
+	return &store.Job{Path: f.Path, Root: f.Root, Title: titleOf(f.File), Lang: f.Lang, Tidy: f.Action == media.Tidy, Label: label(f.Path), Year: f.Year, Poster: f.Poster, App: f.App, ArrID: f.ArrID,
+		Final: strings.TrimSuffix(f.Path, filepath.Ext(f.Path)) + ".mkv", Manual: manual, Stage: store.Waiting, Added: time.Now(), Size: f.Size, Mtime: f.Mtime, Info: f.Info}
+}
+
+// enqueue adds jobs, skipping any that are already there.
+func (a *App) enqueue(l []*store.Job) (n int, err error) {
+	err = a.Store.UpdateJobs(func(d *store.Jobs) {
+		open := map[string]bool{}
+		for _, x := range d.List {
+			if x.Open() {
+				open[x.Path] = true
+			}
+		}
+		for _, j := range l {
+			if open[j.Path] {
+				continue
+			}
+			d.Next++
+			j.ID = d.Next
+			c := *j
+			d.List = append(d.List, &c)
+			n++
+		}
+	})
+	a.poke()
+	return n, err
+}
+
+// Add puts a file in the queue. When the owner asks for it, whatever an
+// earlier try decided doesn't count any more.
 func (a *App) Add(path string, manual bool) (*store.Job, error) {
+	if manual {
+		_ = a.Store.Update(func(m *store.Main) error {
+			if k, ok := m.Marks[path]; ok && !k.Never {
+				delete(m.Marks, path)
+			}
+			return nil
+		})
+	}
 	f, err := a.findRow(path)
 	if err != nil {
 		return nil, userErr("That file isn't in the library. Scan again first.")
 	}
-	if f.Info.Err != "" {
-		return nil, userErr("That file can't be read, so it can't be converted.")
+	if err := jobErr(f); err != nil {
+		return nil, err
 	}
-	tidy := f.Action == media.Tidy
-	if f.JobID != 0 {
-		return nil, userErr("That's already in the queue.")
-	}
-	if tidy {
-		// Only tracks go, so it doesn't matter what the picture is.
-	} else if f.Info.HDR != "" || f.Info.Interlaced || f.Info.Ours || media.Res(f.Info.Width, f.Info.Height) == "4K" {
-		return nil, userErr(f.Reason + ".")
-	}
-	j := &store.Job{Path: path, Root: f.Root, Title: titleOf(f.File), Lang: f.Lang, Tidy: tidy, Label: label(path), Year: f.Year, Poster: f.Poster, App: f.App, ArrID: f.ArrID,
-		Manual: manual, Stage: store.Waiting, Added: time.Now(), Size: f.Size, Mtime: f.Mtime, Info: f.Info}
-	var dup bool
-	err = a.Store.UpdateJobs(func(d *store.Jobs) {
-		for _, x := range d.List {
-			dup = dup || x.Open() && x.Path == path
-		}
-		if dup {
-			return
-		}
-		d.Next++
-		j.ID = d.Next
-		j.Final = strings.TrimSuffix(path, filepath.Ext(path)) + ".mkv"
-		d.List = append(d.List, j)
-	})
-	if dup {
-		return nil, userErr("That's already in the queue.")
-	}
+	j := newJob(f, manual)
+	n, err := a.enqueue([]*store.Job{j})
 	if err != nil {
 		return nil, err
 	}
-	c := *j
-	a.poke()
-	return &c, nil
+	if n == 0 {
+		return nil, userErr("That's already in the queue.")
+	}
+	return j, nil
 }
 
 func (a *App) poke() {
@@ -119,8 +160,26 @@ func (a *App) workOnce() {
 		idle("Paused by you")
 		return
 	}
-	waiting := a.jobs(func(j *store.Job) bool { return j.Stage == store.Waiting && a.ready(j.ID) })
-	sort.SliceStable(waiting, func(i, k int) bool { return waiting[i].Manual && !waiting[k].Manual })
+	a.mu.Lock()
+	block, soon := a.blocked, a.updSoon
+	a.mu.Unlock()
+	if soon {
+		idle("Updating")
+		a.updateNow()
+		return
+	}
+	stuck := 0
+	waiting := a.jobs(func(j *store.Job) bool {
+		if j.Stage != store.Waiting {
+			return false
+		}
+		if !a.ready(j.ID) {
+			stuck++
+			return false
+		}
+		return true
+	})
+	inOrder(waiting)
 	var next *store.Job
 	switch {
 	case len(waiting) > 0 && waiting[0].Manual:
@@ -130,11 +189,15 @@ func (a *App) workOnce() {
 	case !onNow(s, time.Now()):
 		idle(fmt.Sprintf("Automatic work starts at %02d:00", s.From))
 	case a.reviewCount() >= 10:
-		idle("10 films are waiting for your OK")
+		idle("10 titles are waiting for your OK")
 	case a.heldBytes() > int64(s.HoldCapGB)*1e9:
 		idle("The holding folder is full. It empties as originals reach their time limit")
+	case time.Now().Before(block.until):
+		idle(block.why)
 	case len(waiting) > 0:
 		next = &waiting[0]
+	case stuck >= 5:
+		idle("Waiting for files that are in use")
 	default:
 		c := a.candidates()
 		if len(c) == 0 {
@@ -260,22 +323,32 @@ func (a *App) process(id int) {
 	a.mu.Lock()
 	a.stopJob = cancel
 	a.mu.Unlock()
+	a.setLive(func(l *Live) { l.begun, l.lost = time.Now(), 0 })
 	defer a.setLive(func(l *Live) { *l = Live{Holding: l.Holding, Watching: l.Watching} })
 	err := a.convert(ctx, j)
 	if err == nil || a.ctx.Err() != nil { // shutting down: recover() puts it back in the queue
 		return
 	}
 	a.dropWork(j)
+	a.dropPics(id)
 	var w *waitErr
 	switch {
 	case ctx.Err() != nil: // removed by the owner
 		_ = a.Store.UpdateJob(id, func(x *store.Job) { x.Stage, x.Note, x.Ended = store.Failed, "Stopped by you", time.Now() })
+		a.mark(j, "You stopped this one", true) // or automatic mode would start it again
 	case errors.As(err, &w):
-		a.later(id, 10*time.Minute)
+		if w.all {
+			a.later(id, 2*time.Minute)
+			a.mu.Lock()
+			a.blocked = blocked{w.msg, time.Now().Add(2 * time.Minute)}
+			a.mu.Unlock()
+		} else {
+			a.later(id, 10*time.Minute)
+		}
 		_ = a.Store.UpdateJob(id, func(x *store.Job) { x.Stage, x.Note = store.Waiting, w.msg })
 	default:
 		_ = a.Store.UpdateJob(id, func(x *store.Job) { x.Stage, x.Note, x.Ended = store.Failed, sentence(err.Error()), time.Now() })
-		a.mark(j, "The last try failed: "+err.Error(), true)
+		a.mark(j, failedText+err.Error(), true)
 		a.warn(j.Title+" "+j.Label, err.Error()+". Your original hasn't been touched.")
 		a.failStop()
 	}
@@ -345,7 +418,7 @@ func (a *App) method() (string, error) {
 	defer a.mu.Unlock()
 	switch a.intel {
 	case "":
-		return "", waitFor("Still checking what this computer can do")
+		return "", waitAll("Still checking what this computer can do")
 	case "ok":
 		return media.Intel, nil
 	}
@@ -374,7 +447,7 @@ func (a *App) convert(ctx context.Context, j *store.Job) error {
 		return fmt.Errorf("couldn't make Shrinkarr's working folder: %w", err)
 	}
 	if free, err := freeSpace(dir); err == nil && free < j.Size+int64(s.MinFreeGB)*1e9 {
-		return waitFor("Not enough free space: %s left on the drive", human(free))
+		return waitAll("Not enough free space: %s left on the drive", human(free))
 	}
 	work := filepath.Join(dir, "Work", fmt.Sprintf("%d-%s", j.ID, store.RandomToken(3)))
 	if err := os.MkdirAll(work, 0o755); err != nil {
@@ -408,8 +481,13 @@ func (a *App) convert(ctx context.Context, j *store.Job) error {
 			return a.tidyUp(ctx, j, plan)
 		}
 		a.dropWork(j)
+		a.dropPics(j.ID)
 		a.logf("job %d: left alone: %s", j.ID, why)
-		return a.Store.UpdateJob(j.ID, func(x *store.Job) { x.Stage, x.Note, x.Test, x.Ended = store.Left, why, res, time.Now() })
+		return a.Store.UpdateJob(j.ID, func(x *store.Job) {
+			x.Stage, x.Note, x.Test, x.Ended = store.Left, why, res, time.Now()
+			x.Spent = a.spent()
+			slim(x)
+		})
 	}
 	if res.Best == nil {
 		return leave(res.Reason)
@@ -421,29 +499,67 @@ func (a *App) convert(ctx context.Context, j *store.Job) error {
 	if err := a.Store.UpdateJob(j.ID, func(x *store.Job) { x.Test = res }); err != nil {
 		return err
 	}
-	a.logf("job %d: converting at quality %d (score %.1f, detail %.0f%%)", j.ID, res.Best.Q, res.Best.VMAF, res.Best.Detail)
-	p = a.stage(j, store.Converting)
-	start := time.Now()
-	frames, err := a.Tools.Convert(ctx, &a.hold, j.Path, j.Work, j.Info, plan, s.EnglishOnly, media.Encoder{Kind: kind, Q: res.Best.Q}, p)
-	if err != nil {
-		return err
+	q, start := res.Best.Q, time.Now()
+	for try := 1; ; try++ {
+		a.logf("job %d: converting at quality %d (score %.1f, detail %.0f%%)", j.ID, q, res.Best.VMAF, res.Best.Detail)
+		p = a.stage(j, store.Converting)
+		frames, err := a.Tools.Convert(ctx, &a.hold, j.Path, j.Work, j.Info, plan, s.EnglishOnly, media.Encoder{Kind: kind, Q: q}, p)
+		if err != nil {
+			return err
+		}
+		st, err := os.Stat(j.Work)
+		if err != nil {
+			return err
+		}
+		if pct := (1 - float64(st.Size())/float64(j.Size-drops)) * 100; pct < s.Rules.MinSavePct {
+			return leave(fmt.Sprintf("It only came out %.0f%% smaller", max(pct, 0)))
+		}
+		p = a.stage(j, store.Checking)
+		now, err := a.Tools.Check(ctx, &a.hold, j.Work, st.Size(), j.Info, plan, frames, func(x float64) { p(x * 0.8) })
+		if err != nil {
+			return err
+		}
+		f, err := a.Tools.Compare(ctx, &a.hold, j.Path, j.Work, j.Info, now, work, func(x float64) { p(0.8 + x*0.19) })
+		if err != nil {
+			return err
+		}
+		if !f.Good(s.Rules) {
+			a.logf("job %d: the finished picture scored %.1f, and %.1f at %.0fs", j.ID, f.VMAF, f.Low, f.At)
+			lo, _ := media.Range(kind)
+			if try == 1 && q-3 >= lo { // some part was harder than the samples: once more, with more data
+				q -= 3
+				continue
+			}
+			return leave("Parts of the finished file didn't look good enough")
+		}
+		if err := a.unchanged(j); err != nil {
+			return err
+		}
+		clips := false
+		if s.Review {
+			if err := a.Tools.Clips(ctx, &a.hold, j.Path, j.Work, j.Info, now, a.picDir(j.ID)); err == nil {
+				clips = true
+			} else if ctx.Err() != nil {
+				return ctx.Err()
+			} else {
+				a.logf("job %d: no clips: %v", j.ID, err)
+			}
+		}
+		if err := a.Store.UpdateJob(j.ID, func(x *store.Job) { x.Finished, x.Clips = &f, clips }); err != nil {
+			return err
+		}
+		return a.finished(j, st, time.Since(start).Seconds())
 	}
-	secs := time.Since(start).Seconds()
-	st, err := os.Stat(j.Work)
-	if err != nil {
-		return err
+}
+
+// spent is how long this job has taken so far, not counting pauses.
+func (a *App) spent() float64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.live.begun.IsZero() {
+		return 0
 	}
-	p = a.stage(j, store.Checking)
-	if _, err := a.Tools.Check(ctx, &a.hold, j.Work, st.Size(), j.Info, plan, frames, p); err != nil {
-		return err
-	}
-	if err := a.unchanged(j); err != nil {
-		return err
-	}
-	if pct := (1 - float64(st.Size())/float64(j.Size-drops)) * 100; pct < s.Rules.MinSavePct {
-		return leave(fmt.Sprintf("It only came out %.0f%% smaller", max(pct, 0)))
-	}
-	return a.finished(j, st, secs)
+	return (time.Since(a.live.begun) - a.live.lost).Seconds()
 }
 
 // tidyUp makes a copy with only the wanted tracks. Nothing is re-encoded.
@@ -472,13 +588,21 @@ func (a *App) tidyUp(ctx context.Context, j *store.Job, plan media.Plan) error {
 // finished hands a checked file over: to the owner, or straight to the swap.
 func (a *App) finished(j *store.Job, st os.FileInfo, secs float64) error {
 	s := a.Store.Settings()
+	ask := s.Review && (!j.Tidy || s.ReviewTidy) // with only tracks gone, before and after look the same
 	if err := a.Store.UpdateJob(j.ID, func(x *store.Job) {
-		x.Stage, x.NewSize, x.NewTime, x.Seconds, x.Approved = store.Review, st.Size(), st.ModTime().Unix(), secs, !s.Review
+		x.Stage, x.NewSize, x.NewTime, x.Seconds, x.Approved = store.Review, st.Size(), st.ModTime().Unix(), secs, !ask
+		x.Spent = a.spent()
 	}); err != nil {
 		return err
 	}
-	if s.Review {
-		a.tell("Ready for your OK: "+j.Title+" "+j.Label, fmt.Sprintf("%s → %s", human(j.Size), human(st.Size())), notify.Info)
+	if ask {
+		title := "Ready for your OK: " + j.Title + " " + j.Label
+		switch n := a.reviewCount(); {
+		case s.Discord.Every || n == 1: // the first one, then not again until there's a pile
+			a.tell(title, fmt.Sprintf("%s → %s", human(j.Size), human(st.Size())), notify.Info)
+		case n == 10 && s.Auto:
+			a.tell("10 titles are waiting for your OK", "Automatic work has stopped until you've had a look.", notify.Warn)
+		}
 		return nil
 	}
 	a.trySwap(j.ID)

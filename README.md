@@ -19,8 +19,8 @@
 | **Look** | Reads every file and says what it would do, and why. Good files are left alone. |
 | **Test** | Converts short samples and scores them. Picks the smallest version that passes for picture, worst moments and fine detail. If nothing passes, the file is left alone. |
 | **Convert** | Makes a new H.265 file in a separate folder. The best English sound, English subtitles, chapters and fonts are copied untouched; other languages, commentary and audio description are dropped. A Dolby Digital Plus track is added if there isn't one that suits TV speakers. |
-| **Check** | Plays the whole new file through and compares its length, frames and tracks. |
-| **Your OK** | Shows before and after, side by side. You can turn this off later. |
+| **Check** | Plays the whole new file through, compares its length, frames and tracks, then scores its picture against the original in up to 8 places. If any part falls short it tries once more with better settings, or leaves the file alone. |
+| **Your OK** | Shows before and after, as pictures and as short clips. You can OK them all at once, or turn this off later. Files that only lost tracks go straight in. |
 | **Swap** | Moves the original into a holding folder and the new file into its place, then tells Radarr or Sonarr and Plex. |
 | **Clear up** | Deletes the original once Radarr or Sonarr and Plex have all seen the new file. Turn this off to keep originals for 14 days with an Undo button. Foreign films that lose their own language are always kept that long. |
 

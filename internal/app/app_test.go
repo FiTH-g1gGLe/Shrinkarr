@@ -456,7 +456,7 @@ func TestConvertBecomesTidy(t *testing.T) {
 	r := newRig(t, ".mkv")
 	r.a.Radarr().Protect(context.Background())
 	r.a.set(func(s *store.Settings) error {
-		s.Protect = true
+		s.Protect, s.ReviewTidy = true, true
 		s.Rules.MinDetail = 101 // nothing can pass
 		return nil
 	})
@@ -554,5 +554,213 @@ func TestStartNow(t *testing.T) {
 	call("false")
 	if onNow(r.a.Store.Settings(), time.Now()) {
 		t.Fatal("didn't go back to normal hours")
+	}
+}
+
+func (r *rig) post(h http.HandlerFunc, what, body string) (out map[string]any) {
+	r.t.Helper()
+	q := httptest.NewRequest("POST", "/", strings.NewReader(body))
+	q.SetPathValue("what", what)
+	w := httptest.NewRecorder()
+	h(w, q)
+	json.Unmarshal(w.Body.Bytes(), &out)
+	if w.Code != 200 {
+		r.t.Fatalf("%s: %d %v", what, w.Code, out)
+	}
+	return
+}
+func (r *rig) act(id int, what string) {
+	r.t.Helper()
+	q := httptest.NewRequest("POST", "/", strings.NewReader("{}"))
+	q.SetPathValue("id", itoa(id))
+	q.SetPathValue("action", what)
+	w := httptest.NewRecorder()
+	r.a.hJobAction(w, q)
+	if w.Code != 200 {
+		r.t.Fatalf("%s: %d %s", what, w.Code, w.Body)
+	}
+}
+func (r *rig) copies(n int) {
+	b, _ := os.ReadFile(r.film)
+	for i := range n {
+		os.WriteFile(filepath.Join(filepath.Dir(r.film), "Other S01E0"+itoa(i+1)+".mkv"), b, 0o644)
+	}
+	r.scan()
+}
+func (r *rig) auto() {
+	r.a.set(func(s *store.Settings) error { s.Auto, s.From, s.To = true, 0, 0; return nil })
+}
+
+// Stopping or removing something has to stick in automatic mode.
+func TestStopSticks(t *testing.T) {
+	r := newRig(t, ".mkv")
+	r.auto()
+	r.plex.transcode = false
+	if len(r.a.candidates()) != 1 {
+		t.Fatal("nothing to do")
+	}
+	go func() {
+		for range 400 {
+			time.Sleep(20 * time.Millisecond)
+			r.a.mu.Lock()
+			on := r.a.live.Stage != "" && r.a.stopJob != nil
+			if on {
+				r.a.stopJob()
+			}
+			r.a.mu.Unlock()
+			if on {
+				return
+			}
+		}
+	}()
+	r.a.workOnce()
+	l := r.a.jobs(func(*store.Job) bool { return true })
+	if len(l) != 1 || l[0].Note != "Stopped by you" || len(r.a.candidates()) != 0 || len(r.a.problems()) != 0 {
+		t.Fatalf("%+v, %d would start", l, len(r.a.candidates()))
+	}
+	// Asking for it by hand still works, and removing that sticks too.
+	r.a.set(func(s *store.Settings) error { s.Paused = true; return nil })
+	j, err := r.a.Add(r.film, true)
+	if err != nil || j.Tidy {
+		t.Fatal(err)
+	}
+	r.act(j.ID, "discard")
+	if len(r.a.candidates()) != 0 {
+		t.Fatal("a removed file would be picked again")
+	}
+}
+
+// When nothing can start, the queue doesn't fill up.
+func TestNoFlood(t *testing.T) {
+	r := newRig(t, ".mkv")
+	r.copies(8)
+	r.auto()
+	waiting := func() int { return len(r.a.jobs(func(j *store.Job) bool { return j.Stage == store.Waiting })) }
+	r.a.set(func(s *store.Settings) error { s.MinFreeGB = 1e8; return nil })
+	for range 5 {
+		r.a.workOnce()
+		r.a.wg.Wait()
+	}
+	if waiting() != 1 || !strings.Contains(r.a.live.Idle, "free space") {
+		t.Fatalf("%d queued, %q", waiting(), r.a.live.Idle)
+	}
+	r.a.blocked = blocked{}
+	r.a.set(func(s *store.Settings) error { s.MinFreeGB = 0; return nil })
+	r.plex.down = true
+	for range 5 {
+		r.a.workOnce()
+		r.a.wg.Wait()
+	}
+	if waiting() > 2 {
+		t.Fatalf("%d queued with Plex offline", waiting())
+	}
+}
+
+func TestBulk(t *testing.T) {
+	r := newRig(t, ".mkv")
+	r.copies(3)
+	r.a.set(func(s *store.Settings) error { s.Paused = true; return nil })
+	if n := r.post(r.a.hBulk, "add", `{"show":"todo","dry":true}`); n["count"] != 4.0 || len(r.a.jobs(func(*store.Job) bool { return true })) != 0 {
+		t.Fatal(n)
+	}
+	if n := r.post(r.a.hBulk, "add", `{"show":"todo","app":"radarr","arrId":5,"season":1,"dry":true}`); n["count"] != 3.0 {
+		t.Fatal(n)
+	}
+	r.post(r.a.hBulk, "add", `{"show":"convert"}`)
+	if n := r.post(r.a.hBulk, "add", `{"show":"convert"}`); n["count"] != 0.0 {
+		t.Fatal("added twice")
+	}
+	l := r.a.jobs(func(*store.Job) bool { return true })
+	last := l[len(l)-1].ID
+	r.act(last, "next")
+	l = r.a.jobs(func(*store.Job) bool { return true })
+	inOrder(l)
+	if len(l) != 4 || l[0].ID != last {
+		t.Fatalf("%d jobs, first is %d not %d", len(l), l[0].ID, last)
+	}
+	if n := r.post(r.a.hBulk, "clear", `{}`); n["count"] != 4.0 || len(r.a.candidates()) != 4 {
+		t.Fatal(n)
+	}
+	// OK all swaps everything that's waiting for one.
+	r.a.Radarr().Protect(context.Background())
+	r.a.set(func(s *store.Settings) error { s.Paused, s.Protect = false, true; return nil })
+	j := r.convert()
+	if j.Stage != store.Review || j.Finished == nil || !j.Clips || !exists(filepath.Join(r.a.picDir(j.ID), "after.mp4")) || j.Spent <= 0 {
+		t.Fatalf("%+v", j)
+	}
+	r.post(r.a.hBulk, "approve", `{}`)
+	r.a.wg.Wait()
+	if j = r.a.Store.Job(j.ID); j.Stage != store.Done || exists(r.a.picDir(j.ID)) || len(j.Info.Audio) != 0 || j.Info.Duration == 0 {
+		t.Fatalf("%+v", j)
+	}
+}
+
+func TestProblems(t *testing.T) {
+	r := newRig(t, ".mkv")
+	r.a.set(func(s *store.Settings) error { s.Paused = true; return nil })
+	fail := func() *store.Job {
+		j, err := r.a.Add(r.film, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.a.Store.UpdateJob(j.ID, func(x *store.Job) { x.Stage, x.Note, x.Ended = store.Failed, "It broke", time.Now() })
+		r.a.mark(j, failedText+"it broke", true)
+		return j
+	}
+	fail()
+	j := fail()
+	if l := r.a.problems(); len(l) != 1 || l[0].ID != j.ID || len(r.a.candidates()) != 0 {
+		t.Fatalf("%+v", l)
+	}
+	if n := r.post(r.a.hBulk, "retry", `{}`); n["count"] != 1.0 || len(r.a.problems()) != 0 {
+		t.Fatal(n)
+	}
+	r.post(r.a.hBulk, "clear", `{}`)
+	fail()
+	r.post(r.a.hBulk, "dismiss", `{}`)
+	if len(r.a.problems()) != 0 || len(r.a.candidates()) != 0 || r.a.rows()[0].Action != media.Leave {
+		t.Fatalf("%+v", r.a.rows()[0])
+	}
+}
+
+func TestSummaryAndTimeLeft(t *testing.T) {
+	r := newRig(t, ".mkv")
+	now := time.Now()
+	r.a.Store.UpdateJobs(func(d *store.Jobs) {
+		for i := 1; i <= 3; i++ {
+			d.List = append(d.List, &store.Job{ID: i, Stage: store.Done, Ended: now.Add(-time.Hour), Size: 10e9, NewSize: 4e9, Spent: 1000, Tidy: i == 3, Info: media.Info{Duration: 2000}})
+		}
+	})
+	if s := r.a.summaryText(now.Add(-24 * time.Hour)); !strings.HasPrefix(s, "2 shrunk and 1 tidied, saving 18.0 GB.") {
+		t.Error(s)
+	}
+	todo := []Row{{Verdict: media.Verdict{Action: media.Convert}, File: store.File{Info: media.Info{Duration: 6000}}}, {Verdict: media.Verdict{Action: media.Tidy}, File: store.File{Size: 5e9}}}
+	if e := r.a.eta(todo); e != 3500 {
+		t.Error(e)
+	}
+	day := time.Date(2026, 12, 28, 9, 5, 0, 0, time.Local)
+	r.a.set(func(s *store.Settings) error { s.Discord.Enabled = true; return nil })
+	stamp := func() (x time.Time) { r.a.Store.Read(func(m *store.Main) { x = m.LastSummary }); return }
+	r.a.summary(day.Add(-10 * time.Minute))
+	if !stamp().IsZero() {
+		t.Error("too early")
+	}
+	r.a.summary(day)
+	r.a.summary(day.Add(time.Hour))
+	if !stamp().Equal(day) {
+		t.Error("not once a day")
+	}
+}
+
+// An update asked for in the middle of a file waits, and nothing new starts.
+func TestUpdateWaits(t *testing.T) {
+	r := newRig(t, ".mkv")
+	r.a.setLive(func(l *Live) { l.JobID = 7 })
+	if n := r.post(r.a.hInstallUpdate, "", `{}`); n["soon"] != true || !r.a.updateInfo().Soon {
+		t.Fatal(n)
+	}
+	r.post(r.a.hInstallUpdate, "", `{"cancel":true}`)
+	if r.a.updateInfo().Soon {
+		t.Fatal("still waiting")
 	}
 }

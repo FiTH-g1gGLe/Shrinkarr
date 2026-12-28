@@ -67,3 +67,6 @@ a.rstat { display: block; text-decoration: none; } .rstat .n, .rstat .d { displa
 .cmp { max-height: 58vh; margin: 0 auto; width: 100%; }
 .lib > span:first-child, .menu .mi { display: inline-flex; align-items: center; gap: 10px; } .lib .aicon { display: block; }
 .lib .path { display: block; }
+.bulk { max-width: 1120px; margin: 0 0 14px; padding: 12px 16px; flex-wrap: wrap; } .bulk .row { flex-wrap: wrap; }
+.callout.trouble { border-color: color-mix(in srgb, var(--bad) 45%, transparent); } .callout.trouble > svg:first-child { color: var(--bad-2); }
+#vids video { width: 100%; max-height: 58vh; border-radius: 14px; background: #000; display: block; } #kind { margin-bottom: 12px; } .center-t { text-align: center; }

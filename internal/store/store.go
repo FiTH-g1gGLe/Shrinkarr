@@ -55,6 +55,7 @@ type Settings struct {
 	EnglishOnly bool `json:"englishOnly"` // keep only English sound and subtitles
 	DeleteNow   bool `json:"deleteNow"`   // delete originals once the new file is in and seen
 	FetchSubs   bool `json:"fetchSubs"`   // ask Plex for missing English subtitles
+	ReviewTidy  bool `json:"reviewTidy"`  // ask even when only tracks were removed
 	FindEnglish bool `json:"findEnglish"` // ask Radarr/Sonarr for a copy with English sound
 }
 
@@ -69,6 +70,7 @@ func (a Arr) Ready() bool { return a.Enabled && a.URL != "" && a.APIKey != "" }
 type Discord struct {
 	Enabled    bool   `json:"enabled"`
 	WebhookURL Secret `json:"webhookUrl"`
+	Every      bool   `json:"every"` // a message for every file, not just the daily summary
 }
 
 type Plex struct {
@@ -151,17 +153,21 @@ type Job struct {
 	Started  time.Time `json:"started,omitzero"`
 	Ended    time.Time `json:"ended,omitzero"`
 
-	Size    int64             `json:"size"`
-	Mtime   int64             `json:"mtime"`
-	NewSize int64             `json:"newSize,omitempty"`
-	NewTime int64             `json:"newTime,omitempty"`
-	Info    media.Info        `json:"info"`
-	Method  string            `json:"method,omitempty"`
-	Test    *media.TestResult `json:"test,omitempty"`
-	Tidy    bool              `json:"tidy,omitempty"`    // only drops tracks: the picture isn't touched
-	Tracks  string            `json:"tracks,omitempty"`  // what's being dropped, in words
-	Foreign bool              `json:"foreign,omitempty"` // the title's own language is being dropped
-	Seconds float64           `json:"seconds,omitempty"` // how long the conversion took
+	Size     int64             `json:"size"`
+	Mtime    int64             `json:"mtime"`
+	NewSize  int64             `json:"newSize,omitempty"`
+	NewTime  int64             `json:"newTime,omitempty"`
+	Info     media.Info        `json:"info"`
+	Method   string            `json:"method,omitempty"`
+	Test     *media.TestResult `json:"test,omitempty"`
+	Tidy     bool              `json:"tidy,omitempty"`     // only drops tracks: the picture isn't touched
+	Tracks   string            `json:"tracks,omitempty"`   // what's being dropped, in words
+	Foreign  bool              `json:"foreign,omitempty"`  // the title's own language is being dropped
+	Seconds  float64           `json:"seconds,omitempty"`  // how long the conversion took
+	Spent    float64           `json:"spent,omitempty"`    // all of it: testing, converting and checking
+	Finished *media.Final      `json:"finished,omitempty"` // how the finished picture compares
+	Clips    bool              `json:"clips,omitempty"`    // before and after clips are ready
+	Front    time.Time         `json:"front,omitzero"`     // "Do next" was pressed
 
 	HoldUntil time.Time `json:"holdUntil,omitzero"`
 	Held      bool      `json:"held"`             // the original is still in the holding folder
@@ -185,11 +191,12 @@ type Event struct {
 }
 
 type Main struct {
-	Settings Settings        `json:"settings"`
-	Sessions []Session       `json:"sessions"`
-	Marks    map[string]Mark `json:"marks"`
-	Events   []Event         `json:"events"`
-	LastScan time.Time       `json:"lastScan"`
+	Settings    Settings        `json:"settings"`
+	Sessions    []Session       `json:"sessions"`
+	Marks       map[string]Mark `json:"marks"`
+	Events      []Event         `json:"events"`
+	LastScan    time.Time       `json:"lastScan"`
+	LastSummary time.Time       `json:"lastSummary"`
 	// When Shrinkarr last asked for something, and how it went.
 	SubAsks  map[string]Ask `json:"subAsks,omitempty"`
 	CopyAsks map[string]Ask `json:"copyAsks,omitempty"`

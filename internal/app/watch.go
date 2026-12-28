@@ -44,6 +44,7 @@ func (a *App) watch() {
 		}
 		if why == "" && !l.pausedAt.IsZero() {
 			l.started = l.started.Add(time.Since(l.pausedAt)) // keep "time left" honest
+			l.lost += time.Since(l.pausedAt)
 			l.pausedAt = time.Time{}
 		}
 		l.Holding, l.Watching = why, streams

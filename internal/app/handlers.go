@@ -357,7 +357,7 @@ func (a *App) hHome(w http.ResponseWriter, r *http.Request) {
 	s := a.Store.Settings()
 	early := s.Auto && !inWindow(time.Now().Hour(), s.From, s.To)
 	next := a.candidates()
-	n := len(next)
+	n, eta := len(next), a.eta(append(a.queuedRows(), next...))
 	if n > 6 {
 		next = next[:6]
 	}
@@ -369,7 +369,8 @@ func (a *App) hHome(w http.ResponseWriter, r *http.Request) {
 	a.mu.Unlock()
 	out := map[string]any{"files": len(rows), "total": total, "could": could, "actions": acts, "kinds": ks, "noDolby": noDolby, "noEnglish": noEnglish, "noSubs": noSubs, "saved": saved, "held": held,
 		"done": done, "review": review, "warnings": warn, "next": next, "nextCount": n, "live": live, "scan": scan, "paused": s.Paused, "auto": s.Auto,
-		"canStart": early && !onNow(s, time.Now()), "startedEarly": early && onNow(s, time.Now()), "from": s.From}
+		"canStart": early && !onNow(s, time.Now()), "startedEarly": early && onNow(s, time.Now()), "from": s.From,
+		"problems": len(a.problems()), "eta": eta, "hoursADay": hoursADay(s), "queued": len(a.jobs(func(j *store.Job) bool { return j.Stage == store.Waiting }))}
 	if live.JobID != 0 {
 		out["job"] = a.Store.Job(live.JobID)
 	}
@@ -382,38 +383,13 @@ func (a *App) hHome(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) hLibrary(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	show, find, by := q.Get("show"), strings.ToLower(strings.TrimSpace(q.Get("q"))), q.Get("sort")
+	by := q.Get("sort")
+	p := Pick{Show: q.Get("show"), Q: q.Get("q"), Type: q.Get("type"), Season: -1}
 	out := []Row{}
 	for _, x := range a.rows() {
-		switch show {
-		case media.Convert, media.Tidy, media.Leave, media.Look:
-			if x.Action != show {
-				continue
-			}
-		case "noenglish":
-			if !x.NoEnglish {
-				continue
-			}
-		case "nosubs":
-			if !x.NoSubs {
-				continue
-			}
-		case "unlabelled":
-			if !x.Unlabelled {
-				continue
-			}
-		case "dolby":
-			if !x.NeedsDolby {
-				continue
-			}
+		if p.match(x) {
+			out = append(out, x)
 		}
-		if t := q.Get("type"); t == "movie" && x.App != "radarr" || t == "tv" && x.App != "sonarr" {
-			continue
-		}
-		if find != "" && !strings.Contains(strings.ToLower(x.Name+" "+x.Label+" "+x.Path), find) {
-			continue
-		}
-		out = append(out, x)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		x, y := out[i], out[j]
@@ -521,15 +497,29 @@ func (a *App) hScanStop(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) hJobs(w http.ResponseWriter, r *http.Request) {
-	open := r.URL.Query().Get("show") != "history"
-	l := a.jobs(func(j *store.Job) bool { return j.Open() == open })
-	if open {
-		rank := map[string]int{store.Review: 1, store.Waiting: 2}
-		sort.SliceStable(l, func(i, k int) bool { return rank[l[i].Stage] < rank[l[k].Stage] })
-	} else {
+	show := r.URL.Query().Get("show")
+	var l []store.Job
+	more := 0
+	switch show {
+	case "problems":
+		l = a.problems()
+	case "history":
+		l = a.jobs(func(j *store.Job) bool { return !j.Open() })
 		sort.SliceStable(l, func(i, k int) bool { return l[i].Ended.After(l[k].Ended) })
 		if len(l) > 300 {
 			l = l[:300]
+		}
+	default: // what's running, then what needs an OK, then the rest in order
+		review := a.jobs(func(j *store.Job) bool { return j.Stage == store.Review })
+		waiting := a.jobs(func(j *store.Job) bool { return j.Stage == store.Waiting })
+		inOrder(waiting)
+		l = a.jobs(func(j *store.Job) bool { return j.Open() && j.Stage != store.Review && j.Stage != store.Waiting })
+		for _, x := range [][]store.Job{review, waiting} {
+			if len(x) > 50 {
+				more += len(x) - 50
+				x = x[:50]
+			}
+			l = append(l, x...)
 		}
 	}
 	if l == nil {
@@ -538,7 +528,8 @@ func (a *App) hJobs(w http.ResponseWriter, r *http.Request) {
 	a.mu.Lock()
 	live := a.live
 	a.mu.Unlock()
-	writeJSON(w, 200, map[string]any{"jobs": l, "live": live, "paused": a.Store.Settings().Paused})
+	writeJSON(w, 200, map[string]any{"jobs": l, "more": more, "review": a.reviewCount(), "waiting": len(a.jobs(func(j *store.Job) bool { return j.Stage == store.Waiting })),
+		"problems": len(a.problems()), "live": live, "paused": a.Store.Settings().Paused})
 }
 
 func (a *App) hAddJob(w http.ResponseWriter, r *http.Request) {
@@ -566,7 +557,7 @@ func (a *App) hJob(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, j)
 }
 
-var picName = regexp.MustCompile(`^(before|after)\d\.jpg$`)
+var picName = regexp.MustCompile(`^(before|after)(\d\.jpg|\.mp4)$`)
 
 func (a *App) hPicture(w http.ResponseWriter, r *http.Request) {
 	n := r.PathValue("name")
@@ -611,10 +602,13 @@ func (a *App) hJobAction(w http.ResponseWriter, r *http.Request) {
 			err = userErr("This can't be removed right now.")
 		} else {
 			a.dropWork(j)
-			if j.Stage == store.Review {
-				a.mark(j, "You kept the original", true)
+			a.dropPics(id)
+			why := "You kept the original"
+			if j.Stage == store.Waiting {
+				why = "You took this out of the queue"
 			}
-			err = a.Store.UpdateJob(id, func(x *store.Job) { x.Stage, x.Note, x.Ended = store.Left, "You kept the original", time.Now() })
+			a.mark(j, why, true)
+			err = a.Store.UpdateJob(id, func(x *store.Job) { x.Stage, x.Note, x.Ended = store.Left, why, time.Now(); slim(x) })
 		}
 		a.swapMu.Unlock()
 	case "stop":
@@ -628,6 +622,18 @@ func (a *App) hJobAction(w http.ResponseWriter, r *http.Request) {
 		a.hold.Pause(false)
 	case "undo":
 		err = a.Undo(id)
+	case "next":
+		if j.Stage != store.Waiting {
+			err = userErr("That isn't waiting.")
+			break
+		}
+		err = a.Store.UpdateJob(id, func(x *store.Job) { x.Front, x.Manual = time.Now(), true })
+		a.mu.Lock()
+		delete(a.retry, id)
+		a.mu.Unlock()
+		a.poke()
+	case "dismiss":
+		a.dismiss(j.Path)
 	case "retry":
 		if j.Open() || j.Stage == store.Done {
 			err = userErr("There's nothing to retry.")
@@ -690,8 +696,8 @@ func (a *App) hSettings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"username": s.Username, "accent": s.Accent, "theme": s.Theme, "folders": s.Folders, "rules": s.Rules, "method": s.Method, "auto": s.Auto,
 		"review": s.Review, "from": s.From, "to": s.To, "pauseFor": s.PauseFor, "settleDays": s.SettleDays, "holdDays": s.HoldDays, "holdCapGB": s.HoldCapGB, "minFreeGB": s.MinFreeGB,
 		"radarr": app(s.Radarr), "sonarr": app(s.Sonarr), "sabnzbd": app(s.SABnzbd), "protect": s.Protect, "intel": intel, "doneCount": n,
-		"englishOnly": s.EnglishOnly, "deleteNow": s.DeleteNow, "fetchSubs": s.FetchSubs, "findEnglish": s.FindEnglish,
-		"discord": map[string]any{"enabled": s.Discord.Enabled, "hasWebhook": s.Discord.WebhookURL != "", "hint": s.Discord.WebhookURL.Masked()},
+		"englishOnly": s.EnglishOnly, "deleteNow": s.DeleteNow, "reviewTidy": s.ReviewTidy, "fetchSubs": s.FetchSubs, "findEnglish": s.FindEnglish,
+		"discord": map[string]any{"enabled": s.Discord.Enabled, "every": s.Discord.Every, "hasWebhook": s.Discord.WebhookURL != "", "hint": s.Discord.WebhookURL.Masked()},
 		"plex":    map[string]any{"linked": s.Plex.AccountID != 0, "serverName": s.Plex.ServerName, "url": s.Plex.URL}})
 }
 
@@ -783,8 +789,8 @@ func (a *App) hSave(w http.ResponseWriter, r *http.Request) {
 		})
 	case "discord":
 		var b struct {
-			Enabled bool
-			Webhook string
+			Enabled, Every bool
+			Webhook        string
 		}
 		if err = readJSON(r, &b); err != nil {
 			break
@@ -797,6 +803,7 @@ func (a *App) hSave(w http.ResponseWriter, r *http.Request) {
 			if b.Webhook != "" {
 				s.Discord.WebhookURL = store.Secret(b.Webhook)
 			}
+			s.Discord.Every = b.Every
 			if s.Discord.Enabled = b.Enabled; b.Enabled && s.Discord.WebhookURL == "" {
 				return userErr("Paste the webhook address.")
 			}
@@ -838,7 +845,7 @@ func (a *App) saveConvert(b store.Settings) error {
 	return a.set(func(s *store.Settings) error {
 		s.Rules, s.Method, s.Auto, s.Review, s.From, s.To, s.PauseFor = b.Rules, b.Method, b.Auto, b.Review, b.From, b.To, b.PauseFor
 		s.SettleDays, s.HoldDays, s.HoldCapGB, s.MinFreeGB = b.SettleDays, b.HoldDays, b.HoldCapGB, b.MinFreeGB
-		s.EnglishOnly, s.DeleteNow, s.FetchSubs, s.FindEnglish = b.EnglishOnly, b.DeleteNow, b.FetchSubs, b.FindEnglish
+		s.EnglishOnly, s.DeleteNow, s.FetchSubs, s.FindEnglish, s.ReviewTidy = b.EnglishOnly, b.DeleteNow, b.FetchSubs, b.FindEnglish, b.ReviewTidy
 		return nil
 	})
 }

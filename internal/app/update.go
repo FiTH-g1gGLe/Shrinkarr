@@ -51,6 +51,8 @@ type UpdateInfo struct {
 	How      string `json:"how"`
 	Error    string `json:"error,omitempty"`
 	Updating bool   `json:"updating,omitempty"`
+	Busy     bool   `json:"busy,omitempty"` // a file is being worked on
+	Soon     bool   `json:"soon,omitempty"` // updates when that's done
 }
 
 type ghRelease struct {
@@ -154,9 +156,13 @@ func (a *App) jobUpdateCheck(ctx context.Context) (string, error) {
 }
 
 func (a *App) updateInfo() UpdateInfo {
+	a.mu.Lock()
+	soon := a.updSoon
+	a.mu.Unlock()
+	busy := a.working()
 	a.upd.mu.Lock()
 	defer a.upd.mu.Unlock()
-	out := UpdateInfo{Current: Version, How: updateHow(), Checked: a.upd.checked, Error: a.upd.err, Updating: a.upd.updating}
+	out := UpdateInfo{Current: Version, How: updateHow(), Checked: a.upd.checked, Error: a.upd.err, Updating: a.upd.updating, Busy: busy, Soon: soon}
 	if r := a.upd.rel; r != nil {
 		out.Latest, out.URL, out.Published = strings.TrimPrefix(r.TagName, "v"), r.HTMLURL, r.PublishedAt
 		out.Notes = r.Body
@@ -180,61 +186,93 @@ func (a *App) hUpdate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, a.updateInfo())
 }
 
-// hInstallUpdate downloads the new version, checks it against GitHub's
-// published checksum, swaps it in and restarts Shrinkarr.
+// hInstallUpdate updates now or, in the middle of a file, as soon as it's done.
 func (a *App) hInstallUpdate(w http.ResponseWriter, r *http.Request) {
-	if updateHow() != "button" {
-		fail(w, userErr("Shrinkarr can't update itself here. In Docker, pull the new image (see the guide)."))
+	var b struct{ Cancel bool }
+	if err := readJSON(r, &b); err != nil {
+		fail(w, err)
 		return
+	}
+	if b.Cancel || a.working() {
+		a.mu.Lock()
+		a.updSoon = !b.Cancel
+		a.mu.Unlock()
+		writeJSON(w, 200, map[string]any{"ok": true, "soon": !b.Cancel})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Minute)
+	defer cancel()
+	latest, err := a.install(ctx)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "version": latest})
+}
+
+// updateNow runs the update that was waiting for a quiet moment.
+func (a *App) updateNow() {
+	a.mu.Lock()
+	a.updSoon = false
+	a.mu.Unlock()
+	ctx, cancel := context.WithTimeout(a.ctx, 15*time.Minute)
+	defer cancel()
+	if _, err := a.install(ctx); err != nil {
+		a.warn("The update didn't work", err.Error())
+		return
+	}
+	select { // nothing new starts before the restart
+	case <-a.ctx.Done():
+	case <-time.After(20 * time.Second):
+	}
+}
+
+// install downloads the new version, checks it against GitHub's published
+// checksum, swaps it in and restarts Shrinkarr.
+func (a *App) install(ctx context.Context) (string, error) {
+	if updateHow() != "button" {
+		return "", userErr("Shrinkarr can't update itself here. In Docker, pull the new image (see the guide).")
 	}
 	if a.Restart == nil {
-		fail(w, userErr("This copy of Shrinkarr can't restart itself. Download the new version from GitHub instead."))
-		return
-	}
-	if a.working() {
-		fail(w, userErr("Shrinkarr is in the middle of a film. Let it finish (or remove it from the queue), then update."))
-		return
+		return "", userErr("This copy of Shrinkarr can't restart itself. Download the new version from GitHub instead.")
 	}
 	a.upd.mu.Lock()
 	if a.upd.updating {
 		a.upd.mu.Unlock()
-		fail(w, userErr("An update is already under way."))
-		return
+		return "", userErr("An update is already under way.")
 	}
 	rel := a.upd.rel
 	if rel == nil || !newerVersion(rel.TagName, Version) {
 		a.upd.mu.Unlock()
-		fail(w, userErr("You're already on the newest version."))
-		return
+		return "", userErr("You're already on the newest version.")
 	}
 	a.upd.updating = true
 	a.upd.mu.Unlock()
-	done := func() { a.upd.mu.Lock(); a.upd.updating = false; a.upd.mu.Unlock() }
-
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Minute)
-	defer cancel()
+	failed := func(err error) (string, error) {
+		a.upd.mu.Lock()
+		a.upd.updating = false
+		a.upd.mu.Unlock()
+		a.logf("update to %s failed: %v", rel.TagName, err)
+		return "", err
+	}
 	newExe, err := a.downloadUpdate(ctx, rel)
 	if err != nil {
-		done()
-		a.logf("update to %s failed: %v", rel.TagName, err)
-		fail(w, err)
-		return
+		return failed(err)
 	}
 	if err := swapExe(newExe); err != nil {
 		_ = os.Remove(newExe)
-		done()
-		a.logf("update to %s failed: %v", rel.TagName, err)
-		fail(w, userErr("Downloaded the update but couldn't put it in place: "+err.Error()))
-		return
+		return failed(userErr("Downloaded the update but couldn't put it in place: " + err.Error()))
 	}
 	latest := strings.TrimPrefix(rel.TagName, "v")
 	a.logf("updated from %s to %s ; restarting", Version, latest)
 	a.Store.Event("action", "Updating Shrinkarr", fmt.Sprintf("%s → %s", Version, latest))
-	writeJSON(w, 200, map[string]any{"ok": true, "version": latest})
 	go func() {
 		time.Sleep(1500 * time.Millisecond) // let the answer reach the browser
+		a.swapMu.Lock()                     // and never cut a swap short
 		a.Restart()
+		a.swapMu.Unlock()
 	}()
+	return latest, nil
 }
 
 // downloadUpdate fetches this computer's file from the release, checks its

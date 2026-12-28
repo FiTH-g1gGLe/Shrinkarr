@@ -25,7 +25,7 @@ func (a *App) inUse(ctx context.Context, j *store.Job) error {
 	if p := a.Plex(); p != nil {
 		ss, err := p.Sessions(ctx)
 		if err != nil {
-			return waitFor("Waiting for Plex: %v", err)
+			return waitAll("Waiting for Plex: %v", err)
 		}
 		for _, s := range ss {
 			for _, f := range s.Files {
@@ -38,7 +38,7 @@ func (a *App) inUse(ctx context.Context, j *store.Job) error {
 	if c := a.arrFor(j.App); c != nil && j.ArrID > 0 {
 		busy, err := c.Busy(ctx, j.ArrID)
 		if err != nil {
-			return waitFor("Waiting for %s: %v", c.Name, err)
+			return waitAll("Waiting for %s: %v", c.Name, err)
 		}
 		if busy {
 			return waitFor("%s is downloading a new copy", c.Name)
@@ -66,6 +66,8 @@ func (a *App) trySwap(id int) {
 	default:
 		a.dropWork(j)
 		_ = a.Store.UpdateJob(id, func(x *store.Job) { x.Stage, x.Note, x.Ended = store.Failed, sentence(err.Error()), time.Now() })
+		a.dropPics(id)
+		a.mark(j, failedText+err.Error(), true)
 		a.warn(j.Title+" "+j.Label, err.Error())
 		a.failStop()
 	}
@@ -148,10 +150,12 @@ func (a *App) swapped(j *store.Job) error {
 	}
 	if err := a.Store.UpdateJob(j.ID, func(x *store.Job) {
 		x.Stage, x.Held, x.Notify, x.Ended, x.HoldUntil, x.Note = store.Done, true, true, time.Now(), time.Now().Add(keep), ""
+		slim(x)
 	}); err != nil {
 		return err
 	}
 	_ = os.Remove(filepath.Dir(j.Work))
+	a.dropPics(j.ID)
 	a.relist(j.Path, j.Final)
 	a.logf("job %d: swapped in %s (%s → %s)", j.ID, j.Final, human(j.Size), human(j.NewSize))
 	verb := "Shrunk "
@@ -159,7 +163,7 @@ func (a *App) swapped(j *store.Job) error {
 		verb = "Tidied "
 	}
 	a.Store.Event("fix", verb+strings.TrimSpace(j.Title+" "+j.Label), human(j.Size)+" → "+human(j.NewSize))
-	a.tell(verb+j.Title+" "+j.Label, fmt.Sprintf("%s → %s. %s", human(j.Size), human(j.NewSize), kept), notify.Good)
+	a.news(verb+j.Title+" "+j.Label, fmt.Sprintf("%s → %s. %s", human(j.Size), human(j.NewSize), kept), notify.Good)
 	return nil
 }
 

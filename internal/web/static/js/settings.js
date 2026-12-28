@@ -145,6 +145,7 @@ async function pageSettings(main, sec) {
     P.innerHTML = `<h2>Best of both</h2><p class="lead">Every file is tested first. Shrinkarr picks the smallest version that still passes the picture checks, and leaves the file alone if nothing does.</p>
       ${toggle("auto", s.auto, "Convert automatically", s.doneCount < 3 ? `Unlocks once you've approved 3 titles yourself. So far: ${s.doneCount}.` : "Works through new arrivals, then the biggest savings.")}
       ${toggle("review", s.review, "Ask me before each swap", "Shows before and after, and waits for your OK.")}
+      ${toggle("reviewTidy", s.reviewTidy, "Ask about tracks-only files too", "When only extra tracks were removed, before and after look exactly the same, so these normally go straight in once they're checked.")}
       <h2>Sound and subtitles</h2>
       ${toggle("englishOnly", s.englishOnly, "English only", "Keeps the best English sound and the English subtitles, and removes the rest, commentary and audio description included. If there's no English sound, the original sound stays. Unlabelled tracks are left alone.")}
       ${toggle("fetchSubs", s.fetchSubs, "Get missing English subtitles", "Asks Plex to download them, a few at a time.")}
@@ -160,7 +161,7 @@ async function pageSettings(main, sec) {
     const n = (id) => Number(qs("#" + id).value);
     onSave(async () => {
       if (!qs("#review").checked && s.review && !(await ask("Swap without asking?", "Files that pass every check get swapped in by themselves." + (qs("#deleteNow").checked ? " Their originals are deleted, with no undo." : " Originals are still kept.") + "", "Yes, that's fine"))) throw new Error("Not changed.");
-      await api("/settings/convert", { method: "PUT", body: { auto: qs("#auto").checked, review: qs("#review").checked, englishOnly: qs("#englishOnly").checked, fetchSubs: qs("#fetchSubs").checked, findEnglish: qs("#findEnglish").checked, deleteNow: qs("#deleteNow").checked, from: n("from"), to: n("to"), pauseFor: qs("#pauseFor").value, settleDays: n("settleDays"), holdDays: n("holdDays"), holdCapGB: n("holdCapGB"), minFreeGB: n("minFreeGB"), method: qs("[name=method]:checked").value,
+      await api("/settings/convert", { method: "PUT", body: { auto: qs("#auto").checked, review: qs("#review").checked, reviewTidy: qs("#reviewTidy").checked, englishOnly: qs("#englishOnly").checked, fetchSubs: qs("#fetchSubs").checked, findEnglish: qs("#findEnglish").checked, deleteNow: qs("#deleteNow").checked, from: n("from"), to: n("to"), pauseFor: qs("#pauseFor").value, settleDays: n("settleDays"), holdDays: n("holdDays"), holdCapGB: n("holdCapGB"), minFreeGB: n("minFreeGB"), method: qs("[name=method]:checked").value,
         rules: Object.fromEntries(["minVmaf", "minWorst", "minDetail", "minSavePct", "over1080", "over720", "overSD"].map((k) => [k, n(k)])) } });
       s = await api("/settings");
     });
@@ -174,9 +175,9 @@ async function pageSettings(main, sec) {
     const f = appForm(qs("#af"), sec, s[sec], true); onSave(f.save);
     act(qs("#off"), "One moment…", async () => { if (!(await ask(`Disconnect ${NAMES[sec]}?`, "You can connect it again whenever you like.", "Disconnect", true))) return; await api("/settings/" + sec, { method: "PUT", body: { enabled: false, url: s[sec].url, apiKey: "" } }); pageSettings(main, sec); });
   } else if (sec === "discord") {
-    P.innerHTML = `<h2>Discord</h2>${toggle("don", s.discord.enabled, "Send messages to Discord", "When something's ready for your OK, gets swapped in, or needs you.")}<label class="field"><span>Channel webhook address</span><input type="password" id="hook" autocomplete="off" placeholder="${s.discord.hasWebhook ? `Saved (${esc(s.discord.hint)}). Leave blank to keep it.` : "https://discord.com/api/webhooks/…"}"><small>In Discord: channel settings → Integrations → Webhooks → Copy Webhook URL.</small></label><button class="btn sm" id="dt">Send a test message</button>${save}`;
+    P.innerHTML = `<h2>Discord</h2>${toggle("don", s.discord.enabled, "Send messages to Discord", "A summary each morning at 9, and a message when something needs you.")}${toggle("every", s.discord.every, "Tell me about every file", "Also sends a message each time one is finished.")}<label class="field"><span>Channel webhook address</span><input type="password" id="hook" autocomplete="off" placeholder="${s.discord.hasWebhook ? `Saved (${esc(s.discord.hint)}). Leave blank to keep it.` : "https://discord.com/api/webhooks/…"}"><small>In Discord: channel settings → Integrations → Webhooks → Copy Webhook URL.</small></label><button class="btn sm" id="dt">Send a test message</button>${save}`;
     act(qs("#dt"), "Sending…", async () => { await api("/settings/discord/test", { method: "POST", body: { webhook: qs("#hook").value } }); toast("Sent. Check your channel", "ok"); });
-    onSave(() => api("/settings/discord", { method: "PUT", body: { enabled: qs("#don").checked, webhook: qs("#hook").value } }));
+    onSave(() => api("/settings/discord", { method: "PUT", body: { enabled: qs("#don").checked, every: qs("#every").checked, webhook: qs("#hook").value } }));
   } else if (sec === "health") {
     P.innerHTML = `<div class="row between"><h2 style="margin:0">Health</h2><button class="btn sm" id="re">${I.refresh} Check again</button></div><div class="checks" id="hc" style="margin-top:16px"><span class="spinner"></span></div><h2>What's been happening</h2><div id="ev"></div>`;
     qs("#re").onclick = () => pageSettings(main, "health");
@@ -198,6 +199,12 @@ async function background(root) {
 async function updates(root) {
   const u = await api("/update").catch((e) => ({ error: e.message }));
   if (!root.isConnected) return;
-  root.innerHTML = u.available ? `<div class="glass hset"><div><strong>Version ${esc(u.latest)} is ready</strong></div><button class="btn sm primary" id="ug">Update now</button></div>` : `${esc(u.error || "You're on the newest version.")} <a href="https://github.com/FiTH-g1gGLe/Shrinkarr/releases" target="_blank" rel="noopener">See all versions</a>`;
-  act(qs("#ug", root), "Updating…", async () => { await api("/update/install", { method: "POST", body: {} }); toast("Updated. Restarting…", "ok"); setTimeout(() => location.reload(), 9000); });
+  root.innerHTML = u.available ? `<div class="glass hset"><div><strong>Version ${esc(u.latest)} is ready</strong>${u.soon ? `<div class="small dim">It'll update when this file is finished.</div>` : u.busy ? `<div class="small dim">A file is being worked on. It'll be left to finish first.</div>` : ""}</div>${u.soon ? `<button class="btn sm" id="uc">Don't</button>` : `<button class="btn sm primary" id="ug">${u.busy ? "Update when it's finished" : "Update now"}</button>`}</div>` : `${esc(u.error || "You're on the newest version.")} <a href="https://github.com/FiTH-g1gGLe/Shrinkarr/releases" target="_blank" rel="noopener">See all versions</a><div class="row" style="margin-top:10px"><button class="btn sm" id="uk">Check again</button></div>`;
+  act(qs("#uk", root), "Checking…", async () => { await api("/update?check=1"); updates(root); });
+  act(qs("#uc", root), "One moment…", async () => { await api("/update/install", { method: "POST", body: { cancel: true } }); updates(root); });
+  act(qs("#ug", root), "Updating…", async () => {
+    const r = await api("/update/install", { method: "POST", body: {} });
+    if (r.soon) { toast("It'll update when this file is finished", "ok"); updates(root); return; }
+    toast("Updated. Restarting…", "ok"); setTimeout(() => location.reload(), 9000);
+  });
 }

@@ -2,6 +2,7 @@ package media
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -223,6 +224,54 @@ func TestTidyRealFile(t *testing.T) {
 		os.WriteFile(dst, b[:len(b)*2/3], 0o644)
 		if _, err := tl.CheckTidy(ctx, h, src, dst, int64(len(b)*2/3), in, p, func(float64) {}); err == nil {
 			t.Errorf("%s: a damaged file passed", c.ext)
+		}
+	}
+}
+
+// The finished picture is compared in several places, whatever the container
+// did to the timing, and the wrong or a spoiled picture is caught.
+func TestCompareFinished(t *testing.T) {
+	tl := testTools(t)
+	dir, ctx, h := t.TempDir(), context.Background(), &Holder{}
+	mk := func(name string, args ...string) (string, Info) {
+		p := filepath.Join(dir, name)
+		if o, err := exec.Command(tl.FFmpeg, append(append([]string{"-v", "error", "-y"}, args...), p)...).CombinedOutput(); err != nil {
+			t.Fatalf("%s: %v %s", name, err, o)
+		}
+		st, _ := os.Stat(p)
+		return p, tl.Probe(ctx, p, st.Size())
+	}
+	base := []string{"-f", "lavfi", "-i", "testsrc2=s=640x360:r=24000/1001:d=30", "-f", "lavfi", "-i", "sine=d=30"}
+	for _, ext := range []string{".mkv", ".mp4", ".ts"} {
+		src, in := mk("src"+ext, append(base, "-c:v", "libx264", "-crf", "12", "-pix_fmt", "yuv420p", "-c:a", "ac3")...)
+		good, gi := mk("good.mkv", "-i", src, "-c:v", "libx265", "-crf", "18", "-x265-params", "log-level=error", "-c:a", "copy", "-fps_mode", "passthrough")
+		f, err := tl.Compare(ctx, h, src, good, in, gi, dir, func(float64) {})
+		if err != nil || !f.Good(DefaultRules()) || f.Spots != 4 {
+			t.Errorf("%s: a good file failed: %+v %v", ext, f, err)
+		}
+		t.Logf("%s good %+v", ext, f)
+		late, li := mk("late.mkv", "-i", good, "-c", "copy", "-output_ts_offset", "0.12") // starts later
+		if f, err := tl.Compare(ctx, h, src, late, in, li, dir, func(float64) {}); err != nil || !f.Good(DefaultRules()) {
+			t.Errorf("%s: a shifted file failed: %+v %v", ext, f, err)
+		}
+		soft, si := mk("soft.mkv", "-i", src, "-c:v", "libx265", "-crf", "44", "-x265-params", "log-level=error", "-c:a", "copy")
+		if f, err := tl.Compare(ctx, h, src, soft, in, si, dir, func(float64) {}); err == nil && f.Good(DefaultRules()) {
+			t.Errorf("%s: a poor file passed: %+v", ext, f)
+		}
+		wrong, wi := mk("wrong.mkv", "-i", src, "-vf", "hflip,negate", "-c:v", "libx264", "-c:a", "copy")
+		if _, err := tl.Compare(ctx, h, src, wrong, in, wi, dir, func(float64) {}); !errors.Is(err, ErrMismatch) {
+			t.Errorf("%s: the wrong picture gave %v", ext, err)
+		}
+		if ext == ".mkv" {
+			if err := tl.Clips(ctx, h, src, good, in, gi, filepath.Join(dir, "clips")); err != nil {
+				t.Fatal(err)
+			}
+			for _, n := range []string{"before.mp4", "after.mp4"} {
+				st, _ := os.Stat(filepath.Join(dir, "clips", n))
+				if c := tl.Probe(ctx, filepath.Join(dir, "clips", n), st.Size()); c.Codec != "h264" || c.Duration < 9 || len(c.Audio) != 1 {
+					t.Errorf("%s: %+v", n, c)
+				}
+			}
 		}
 	}
 }

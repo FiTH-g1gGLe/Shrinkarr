@@ -1,6 +1,7 @@
 package media
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -83,8 +84,12 @@ func (t *Tools) Test(ctx context.Context, h *Holder, src string, in Info, kind s
 	for i, at := range times {
 		ref := filepath.Join(work, fmt.Sprintf("ref%d.mkv", i))
 		refs = append(refs, ref)
-		err := t.run(ctx, h, nil, "-ss", fsec(at), "-i", "file:"+src, "-t", fsec(length), "-map", fmt.Sprintf("0:%d", in.VideoIndex), "-an", "-sn", "-dn",
-			"-pix_fmt", pix, "-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-fps_mode", "passthrough", ref)
+		args, skip := clipIn(src, at, length)
+		if skip > 0 {
+			args = append(args, "-ss", fsec(skip))
+		}
+		err := t.run(ctx, h, nil, append(args, "-map", fmt.Sprintf("0:%d", in.VideoIndex), "-an", "-sn", "-dn",
+			"-pix_fmt", pix, "-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-fps_mode", "passthrough", ref)...)
 		if err = ignoreWarnings(err); err != nil {
 			return nil, err
 		}
@@ -244,6 +249,14 @@ func startWait(c *exec.Cmd, h *Holder) error {
 		defer h.set(nil)
 	}
 	return c.Wait()
+}
+
+// output runs a command that can be paused, and returns what it printed.
+func output(c *exec.Cmd, h *Holder) ([]byte, error) {
+	var out bytes.Buffer
+	c.Stdout = &out
+	err := startWait(c, h)
+	return out.Bytes(), err
 }
 
 const dw, dh = 640, 360
