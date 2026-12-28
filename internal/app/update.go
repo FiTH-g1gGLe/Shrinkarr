@@ -35,7 +35,7 @@ var releaseHosts = map[string]bool{"github.com": true, "objects.githubuserconten
 // scratch file).
 var exePath = os.Executable
 
-const dumbVersion = "0.1.1" // a build from source without a version: never updates
+const dumbVersion = "0.0.0" // a build from source without a version: never updates
 
 // UpdateInfo is what the Settings page shows.
 type UpdateInfo struct {

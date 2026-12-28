@@ -115,7 +115,7 @@ func main() {
 	local := fmt.Sprintf("http://localhost:%d", opts.port)
 	if serviceRunning() {
 		// A newer download? Update the background copy to it.
-		if running := runningVersion(local); running != "" && running != app.Version && app.Version != "0.1.1" {
+		if running := runningVersion(local); running != "" && running != app.Version && app.Version != "0.0.0" {
 			fmt.Printf("Updating background Shrinkarr from %s to %s (Windows will ask to allow changes)…\n", running, app.Version)
 			if err := serviceCommand("install"); err != nil {
 				fmt.Fprintln(os.Stderr, err)

@@ -17,7 +17,7 @@ import (
 )
 
 // Version is set at build time.
-var Version = "0.1.1"
+var Version = "0.0.0"
 
 // LogPath is the log file, set by main.
 var LogPath string
