@@ -1,0 +1,169 @@
+// Home, Library, Queue and History.
+"use strict";
+
+const STAGES = [["waiting", "Waiting"], ["testing", "Testing"], ["converting", "Converting"], ["checking", "Checking"], ["review", "Your OK"], ["swapping", "Swapping"], ["done", "Done"]];
+const STAGE_NOW = { waiting: "Waiting", testing: "Testing quality", converting: "Converting", checking: "Checking it plays", review: "Waiting for your OK", swapping: "Swapping", undoing: "Putting it back", done: "Done", left: "Left alone", failed: "Didn't work", undone: "Put back" };
+const PILL = { waiting: "waiting", testing: "downloading", converting: "downloading", checking: "finishing", review: "pending", swapping: "finishing", undoing: "finishing", done: "done", left: "waiting", failed: "failed", undone: "waiting" };
+const VERDICT = { convert: ["pending", "Worth converting"], leave: ["done", "Leave alone"], look: ["attention", "Needs a look"] };
+const spill = (c, t) => `<span class="spill2 ${c}">${esc(t)}</span>`;
+const poster = (x) => `<span class="rposter">${x.poster ? `<img src="${esc(x.poster)}" alt="" loading="lazy">` : `<span class="ph">${x.app === "sonarr" ? RI.tv : RI.film}</span>`}${x.app ? `<span class="rtype">${x.app === "sonarr" ? "TV" : "FILM"}</span>` : ""}</span>`;
+const nameOf = (x) => `${esc(x.title || x.name)}${x.label ? ` <span class="yr">${esc(x.label)}</span>` : x.year ? ` <span class="yr">${x.year}</span>` : ""}`;
+
+function tracker(stage) {
+  const i = STAGES.findIndex(([k]) => k === stage);
+  return `<ol class="strack" aria-label="Progress">${STAGES.map(([, l], n) => `<li class="${n < i || stage === "done" ? "done" : n === i ? "now" : ""}"${n === i ? ' aria-current="step"' : ""}><i></i><span>${l}</span></li>`).join("")}</ol>`;
+}
+
+function liveBar(j, live) {
+  if (live.jobId !== j.id) return "";
+  const p = Math.round(live.progress * 100);
+  return `<div class="rprog"><div class="pline"><span class="hi">${esc(STAGE_NOW[live.stage] || "")} ${p}%</span><span class="eta">${live.holding ? "" : live.left > 0 ? esc(mins(live.left)) + " left" : ""}</span></div>
+    <div class="pbar ${live.holding ? "held" : ""}" role="progressbar" aria-valuenow="${p}" aria-valuemin="0" aria-valuemax="100"><i style="width:${Math.max(p, 1)}%"></i></div>${live.holding ? `<div class="pstate"><span class="b">${esc(live.holding)}</span></div>` : ""}</div>`;
+}
+
+// ---------- home ----------
+function pageHome(main) {
+  main.innerHTML = `<div id="home"><div class="skeleton" style="height:180px"></div></div>`;
+  const box = qs("#home");
+  let last = "";
+  const draw = async () => {
+    let h;
+    try { h = await api("/home"); } catch (e) { box.innerHTML = `<div class="notice error">${esc(e.message)}</div>`; return; }
+    setBadge(h.review);
+    const key = JSON.stringify(h);
+    if (key === last || !box.isConnected || qs(".btn:disabled", box)) return;
+    last = key;
+    const s = h.scan, A = h.actions, L = h.live;
+    const scanning = s.running ? `<div class="glass scanbox"><div class="pline"><span class="hi">${esc(s.phase)}</span><span class="eta">${s.phase === "Reading files" ? `${nf(s.done)} of ${nf(s.found)}` : `${nf(s.found)} so far`}</span></div><div class="pbar"><i style="width:${s.phase === "Reading files" && s.found ? Math.max(1, (s.done / s.found) * 100) : 3}%"></i></div><div class="small dim ell">${esc(s.current || "")}</div></div>` : "";
+    const head = h.saved > 0 ? [sz(h.saved), `saved so far, from ${plural(h.done, "title")}`] : h.files ? ["About " + sz(h.could), "could be saved. That's a rough guess until files are tested"] : ["Let's have a look", "Scan your library to see what's worth shrinking"];
+    box.innerHTML = `
+      <div class="homehead"><div><div class="bignum">${esc(head[0])}</div><p class="muted">${esc(head[1])}</p></div>
+        <div class="row"><button class="btn" id="scan">${I.refresh} ${s.running ? "Stop scan" : "Scan library"}</button><button class="btn ${h.paused ? "primary" : ""}" id="pause">${h.paused ? I.play + " Carry on" : I.pause + " Pause"}</button></div></div>
+      ${s.warnings && s.warnings.length ? `<div class="notice warn">${s.warnings.map(esc).join("<br>")}</div>` : ""}
+      ${h.review ? `<a class="glass callout" href="#/queue">${I.hand}<span><strong>${plural(h.review, "title is", "titles are")} waiting for your OK</strong><span class="small muted">Compare before and after, then swap them in</span></span>${I.chev}</a>` : ""}
+      ${scanning}
+      ${h.job ? `<h2>Working on now</h2><div class="req2">${poster(h.job)}<div class="rbody"><div class="rtop"><span class="t">${nameOf(h.job)}</span>${spill(PILL[h.job.stage], STAGE_NOW[h.job.stage])}</div><div class="s">${sz(h.job.size)} to start with</div>${tracker(h.job.stage)}${liveBar(h.job, L)}</div></div>`
+    : `<div class="pstate idle"><span class="sd ${h.paused ? "attention" : "searching"}"></span><strong>${esc(L.idle || "Getting ready")}</strong>${!h.auto && h.files ? `<span class="b">Automatic mode is off. You can turn it on in <a href="#/settings/convert">Settings</a> once you've tried a few.</span>` : ""}</div>`}
+      ${h.files ? `<h2>Your library</h2><div class="split" aria-hidden="true">${["convert", "leave", "look"].map((k) => (A[k].size ? `<i class="${k}" style="flex:${A[k].size / h.total}"></i>` : "")).join("")}</div>
+      <div class="rstats">${[["convert", "pending"], ["leave", "completed"], ["look", "look"]].map(([k, c]) => `<a class="rstat ${c}" href="#/library?show=${k}"><span class="k"><i></i>${VERDICT[k][1]}</span><span class="n">${nf(A[k].count)}</span><span class="d">${sz(A[k].size)}</span></a>`).join("")}</div>
+      <div class="twocol"><section><h2>What it's made of</h2><div class="glass rows">${h.kinds.slice(0, 7).map((k) => `<div><span>${esc(k.name)}</span><span class="dim">${nf(k.count)} · ${sz(k.size)}</span></div>`).join("")}<div><span>No track that suits TV speakers</span><a href="#/library?show=dolby">${nf(h.noDolby)}</a></div><div><span>Originals being kept</span><span class="dim">${sz(h.held)}</span></div></div></section>
+      <section><h2>Next in line</h2><div class="glass rows">${h.next.length ? h.next.map((n) => `<div><span class="ell">${nameOf(n)}</span><span class="dim">about ${sz(n.saving)}</span></div>`).join("") + (h.nextCount > h.next.length ? `<div><a href="#/library?show=convert">See all ${nf(h.nextCount)}</a><span></span></div>` : "") : `<div><span class="muted">Nothing's worth converting right now.</span></div>`}</div></section></div>` : ""}`;
+    act(qs("#scan"), "One moment…", async () => { await api("/scan", { method: s.running ? "DELETE" : "POST", body: s.running ? undefined : {} }); last = ""; setTimeout(draw, 300); });
+    act(qs("#pause"), "One moment…", async () => { await api("/pause", { method: "POST", body: { on: !h.paused } }); last = ""; setTimeout(draw, 300); });
+  };
+  every(draw, 2000);
+}
+
+// ---------- library ----------
+function pageLibrary(main, params) {
+  const st = { show: params.get("show") || "convert", type: "", sort: "saving", q: "", page: 0 };
+  main.innerHTML = `<div class="page-head"><div><h1>Library</h1><div class="muted">What Shrinkarr would do with each file, and why.</div></div></div>
+    <div class="chips">${[["convert", "Worth converting"], ["leave", "Leave alone"], ["look", "Needs a look"], ["dolby", "No TV-friendly sound"], ["", "Everything"]].map(([k, l]) => `<button class="chip ${k === st.show ? "on" : ""}" data-show="${k}">${l}</button>`).join("")}</div>
+    <div class="ltools"><input type="search" id="q" placeholder="Search" aria-label="Search the library"><select id="type" aria-label="Films or TV"><option value="">Films and TV</option><option value="movie">Films</option><option value="tv">TV</option></select>
+    <select id="sort" aria-label="Sort by"><option value="saving">Biggest saving</option><option value="size">Largest</option><option value="name">Name</option></select></div>
+    <div id="list" class="list"></div><div class="pager" id="pager"></div>`;
+  let turn = 0;
+  const load = async () => {
+    const me = ++turn;
+    let r;
+    try { r = await api("/library?" + new URLSearchParams(st)); } catch (e) { qs("#list").innerHTML = `<div class="notice error">${esc(e.message)}</div>`; return; }
+    if (me !== turn || !qs("#list")) return;
+    st.page = Math.max(r.page, 0);
+    qs("#list").innerHTML = r.rows.length ? r.rows.map((f, i) => `<button class="lrow" data-i="${i}">${poster(f)}<span class="lmain"><span class="t">${nameOf(f)}</span><span class="s">${esc(f.reason)}</span><span class="small dim">${esc([f.res, f.codec, f.info.hdr, f.sound].filter(Boolean).join(" · "))}</span></span>
+      <span class="lsize"><b>${sz(f.size)}</b>${f.action === "convert" ? `<span class="save">about ${sz(f.saving)} less</span>` : spill(VERDICT[f.action][0], f.never ? "Never touch" : VERDICT[f.action][1])}</span></button>`).join("") : `<div class="empty"><p>${st.q ? "Nothing matches that." : "Nothing here."}</p></div>`;
+    qsa("[data-i]", qs("#list")).forEach((b) => { b.onclick = () => fileBox(r.rows[+b.dataset.i], load); });
+    qs("#pager").innerHTML = r.pages > 1 ? `<button class="btn sm" id="pp" ${st.page ? "" : "disabled"}>Previous</button><span class="small muted">Page ${st.page + 1} of ${r.pages} · ${nf(r.total)} files</span><button class="btn sm" id="pn" ${st.page + 1 < r.pages ? "" : "disabled"}>Next</button>` : r.total ? `<span class="small muted">${plural(r.total, "file")}</span>` : "";
+    if (qs("#pp")) { qs("#pp").onclick = () => { st.page--; load(); window.scrollTo(0, 0); }; qs("#pn").onclick = () => { st.page++; load(); window.scrollTo(0, 0); }; }
+  };
+  qsa("[data-show]").forEach((b) => { b.onclick = () => { st.show = b.dataset.show; st.page = 0; qsa("[data-show]").forEach((x) => x.classList.toggle("on", x === b)); load(); }; });
+  let t; qs("#q").oninput = (e) => { clearTimeout(t); t = setTimeout(() => { st.q = e.target.value; st.page = 0; load(); }, 250); };
+  qs("#type").onchange = (e) => { st.type = e.target.value; st.page = 0; load(); };
+  qs("#sort").onchange = (e) => { st.sort = e.target.value; st.page = 0; load(); };
+  load();
+}
+
+const kv = (k, v) => (v ? `<div><span>${k}</span><span>${v}</span></div>` : "");
+function fileBox(f, after) {
+  const can = !f.jobId && !f.info.err && !f.info.hdr && !f.info.interlaced && !f.info.ours && f.res !== "4K";
+  const m = modal(`<h2>${nameOf(f)}</h2><p>${spill(VERDICT[f.action][0], VERDICT[f.action][1])}</p><p class="muted">${esc(f.reason)}.</p>
+    <div class="rows plain">${kv("Size", sz(f.size))}${f.action === "convert" ? kv("Rough guess after", sz(f.estSize)) : ""}${kv("Picture", esc([f.res, f.codec, f.info.hdr, f.mbps ? f.mbps.toFixed(1) + " Mbps" : ""].filter(Boolean).join(" · ")))}${kv("Sound", esc(f.sound))}${kv("Subtitles", f.info.subs ? plural(f.info.subs.length, "track") : "")}${f.needsDolby ? kv("TV speakers", "A Dolby Digital Plus track gets added if it's converted") : ""}</div>
+    <p class="small dim path">${esc(f.path)}</p>
+    <div class="foot"><button class="btn" id="nev">${f.never ? "Allow again" : "Never touch"}</button>${can && !f.never ? `<button class="btn primary" id="conv">${f.action === "convert" ? "Test and convert" : "Try it anyway"}</button>` : f.jobId ? `<a class="btn primary" href="#/queue">In the queue</a>` : ""}</div>`);
+  act(qs("#nev", m.el), "Saving…", async () => { await api("/file/never", { method: "POST", body: { path: f.path, on: !f.never } }); m.close(); after(); });
+  act(qs("#conv", m.el), "Adding…", async () => { await api("/jobs", { method: "POST", body: { path: f.path } }); m.close(); toast("Added to the queue", "ok"); location.hash = "#/queue"; });
+}
+
+// ---------- queue ----------
+function scoreLine(j) {
+  const b = j.test && j.test.best;
+  return b ? `<div class="scores"><span><b>${b.vmaf.toFixed(1)}</b> picture score</span><span><b>${b.worst.toFixed(1)}</b> in the worst moments</span><span><b>${Math.round(b.detail)}%</b> of fine detail kept</span></div>` : "";
+}
+
+function pageQueue(main) {
+  main.innerHTML = `<div class="page-head"><div><h1>Queue</h1><div class="muted">Nothing in your library changes until a file has been checked and swapped in.</div></div></div><div id="q" class="list"></div>`;
+  const box = qs("#q");
+  let last = "";
+  const draw = async () => {
+    let r;
+    try { r = await api("/jobs"); } catch (e) { box.innerHTML = `<div class="notice error">${esc(e.message)}</div>`; return; }
+    if (!box.isConnected || qs(".btn:disabled", box)) return;
+    setBadge(r.jobs.filter((j) => j.stage === "review" && !j.approved).length);
+    const key = JSON.stringify(r);
+    if (key === last) return;
+    last = key;
+    box.innerHTML = r.jobs.length ? r.jobs.map((j) => {
+      const live = r.live.jobId === j.id, rev = j.stage === "review";
+      return `<div class="req2" data-id="${j.id}">${poster(j)}<div class="rbody"><div class="rtop"><span class="t">${nameOf(j)}</span>${spill(PILL[j.stage], rev && j.approved ? "Ready to swap" : STAGE_NOW[j.stage])}</div>
+        <div class="s">${rev || j.newSize ? `${sz(j.size)} → <b class="save">${sz(j.newSize)}</b>, ${pct(j.newSize, j.size)}% smaller` : `${sz(j.size)} · ${j.manual ? "added by you" : "picked automatically"}`}</div>
+        ${tracker(j.stage)}${liveBar(j, r.live)}${rev ? scoreLine(j) : ""}${j.note ? `<div class="pstate"><span class="b">${esc(j.note)}</span></div>` : ""}
+        <div class="racts">${live ? `<button class="btn sm danger" data-a="stop">Stop</button>` : ""}${j.stage === "waiting" && !live ? `<button class="btn sm" data-a="discard">Remove</button>` : ""}${rev ? `${j.test && j.test.frames ? `<button class="btn sm" data-cmp>Compare</button>` : ""}<button class="btn sm" data-a="discard">Keep the original</button>${j.approved ? "" : `<button class="btn sm primary" data-a="approve">Swap it in</button>`}` : ""}</div></div></div>`;
+    }).join("") : `<div class="empty"><p>The queue's empty.</p><a class="btn primary" href="#/library?show=convert">Find something to convert</a></div>`;
+    qsa("[data-id]", box).forEach((el) => {
+      const j = r.jobs.find((x) => x.id === +el.dataset.id), c = qs("[data-cmp]", el);
+      if (c) c.onclick = () => compare(j, draw);
+      qsa("[data-a]", el).forEach((b) => act(b, "One moment…", async () => { await doJob(j, b.dataset.a); last = ""; setTimeout(draw, 200); }));
+    });
+  };
+  every(draw, 2000);
+}
+
+async function doJob(j, a) {
+  const q = { stop: ["Stop this conversion?", "The original stays as it is.", "Stop", true], undo: ["Put the original back?", "The smaller version is deleted, and this title gets marked Never touch.", "Put it back", true], "delete-original": ["Delete the original now?", "You won't be able to undo this one. The smaller version stays.", "Delete original", true] }[a];
+  if (q && !(await ask(...q))) return;
+  const r = await api(`/jobs/${j.id}/${a}`, { method: "POST", body: {} });
+  toast(r.waiting ? r.waiting + ". It'll swap by itself when it can" : { approve: "Swapped in. The original is being kept safe", undo: "The original is back", discard: "Kept the original", stop: "Stopped", "delete-original": "Original deleted", retry: "Back in the queue" }[a], "ok");
+}
+
+function compare(j, after) {
+  const n = j.test.frames, src = (w, i) => `/api/v1/jobs/${j.id}/picture/${w}${i}.jpg`;
+  let i = 0;
+  const m = modal(`<div class="cmphead"><h2>${nameOf(j)}</h2><span class="muted">${sz(j.size)} → ${sz(j.newSize)}</span></div>
+    <div class="cmp" id="cmp"><img id="ca" alt="After"><img id="cb" alt="Before"><span class="tag l">Before</span><span class="tag r">After</span><input type="range" min="0" max="100" value="50" aria-label="Slide between before and after"></div>
+    <div class="row between cmpfoot"><div class="tabs">${Array.from({ length: n }, (_, k) => `<button data-k="${k}">${k + 1}</button>`).join("")}</div><label class="check"><input type="checkbox" id="zoom"> Actual size</label></div>${scoreLine(j)}
+    <div class="foot"><button class="btn" id="no">Keep the original</button><button class="btn primary" id="yes">Swap it in</button></div>`, { wide: true });
+  const el = qs("#cmp", m.el), slide = qs("input", el);
+  const cut = () => { el.style.setProperty("--x", slide.value + "%"); };
+  const show = (k) => { i = k; qs("#ca", el).src = src("after", i); qs("#cb", el).src = src("before", i); qsa("[data-k]", m.el).forEach((b) => b.classList.toggle("on", +b.dataset.k === i)); };
+  slide.oninput = cut; cut(); show(0);
+  qsa("[data-k]", m.el).forEach((b) => { b.onclick = () => show(+b.dataset.k); });
+  qs("#zoom", m.el).onchange = (e) => el.classList.toggle("zoom", e.target.checked);
+  act(qs("#yes", m.el), "Swapping…", async () => { await doJob(j, "approve"); m.close(); after(); });
+  act(qs("#no", m.el), "One moment…", async () => { await doJob(j, "discard"); m.close(); after(); });
+}
+
+// ---------- history ----------
+function pageHistory(main) {
+  main.innerHTML = `<div class="page-head"><div><h1>History</h1><div class="muted">Everything that's been done. You can undo a swap for as long as the original is kept.</div></div></div><div id="h" class="list"></div>`;
+  const draw = async () => {
+    const box = qs("#h"); let r;
+    try { r = await api("/jobs?show=history"); } catch (e) { box.innerHTML = `<div class="notice error">${esc(e.message)}</div>`; return; }
+    if (!box) return;
+    box.innerHTML = r.jobs.length ? r.jobs.map((j) => `<div class="req2" data-id="${j.id}">${poster(j)}<div class="rbody"><div class="rtop"><span class="t">${nameOf(j)}</span>${spill(PILL[j.stage], STAGE_NOW[j.stage])}</div>
+      <div class="s">${j.stage === "done" ? `${sz(j.size)} → <b class="save">${sz(j.newSize)}</b>, ${pct(j.newSize, j.size)}% smaller` : esc(j.note || "")}</div>
+      <div class="small dim">${when(j.ended)}${j.seconds ? ` · converted in ${esc(mins(j.seconds))}` : ""}${j.method ? ` · ${j.method === "intel" ? "Intel chip" : "software"}` : ""}${j.held ? ` · original kept until ${new Date(j.holdUntil).toLocaleDateString("en-GB", { day: "numeric", month: "short" })}` : ""}</div>
+      ${j.warning ? `<div class="pstate bad"><span>${esc(j.warning)}</span></div>` : ""}
+      <div class="racts">${j.held ? `<button class="btn sm" data-a="delete-original">Delete original now</button><button class="btn sm" data-a="undo">Undo</button>` : ""}${["failed", "left"].includes(j.stage) ? `<button class="btn sm" data-a="retry">Try again</button>` : ""}</div></div></div>`).join("") : `<div class="empty"><p>Nothing yet.</p></div>`;
+    qsa("[data-id]", box).forEach((el) => qsa("[data-a]", el).forEach((b) => act(b, "One moment…", async () => { await doJob(r.jobs.find((x) => x.id === +el.dataset.id), b.dataset.a); if (b.dataset.a === "retry") location.hash = "#/queue"; else draw(); })));
+  };
+  draw();
+}

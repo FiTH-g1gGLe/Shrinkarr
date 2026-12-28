@@ -1,0 +1,85 @@
+name: Test and build
+
+# Every push to main is tested on Linux and Windows, then published. The
+# download link never changes:
+#   https://github.com/FiTH-g1gGLe/Shrinkarr/releases/latest/download/Shrinkarr-Windows.zip
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  FFMPEG: https://github.com/BtbN/FFmpeg-Builds/releases/download/latest
+
+jobs:
+  test:
+    name: Tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: "1.24" }
+      - name: FFmpeg (the same build that ships)
+        run: |
+          mkdir -p "$RUNNER_TEMP/ff" && cd "$RUNNER_TEMP/ff"
+          curl -fsSLO "$FFMPEG/checksums.sha256"
+          if [ "$RUNNER_OS" = Windows ]; then f=ffmpeg-n8.1-latest-win64-gpl-8.1.zip; else f=ffmpeg-n8.1-latest-linux64-gpl-8.1.tar.xz; fi
+          curl -fsSLO "$FFMPEG/$f"
+          grep " $f\$" checksums.sha256 | sha256sum -c -
+          if [ "$RUNNER_OS" = Windows ]; then 7z x -y "$f" >/dev/null; else tar xJf "$f"; fi
+          mv */bin/ff* .
+          if [ "$RUNNER_OS" = Windows ]; then echo "SHRINKARR_FFMPEG=$(cygpath -w "$PWD")" >> "$GITHUB_ENV"; else echo "SHRINKARR_FFMPEG=$PWD" >> "$GITHUB_ENV"; fi
+      - run: go vet ./...
+      - run: go test -v -timeout 25m ./... | grep -v -E '^(=== RUN|\?)'; exit ${PIPESTATUS[0]}
+      - name: The program starts and answers
+        run: |
+          go build -o shrinkarr.exe ./cmd/shrinkarr
+          ./shrinkarr.exe -no-browser -config "$RUNNER_TEMP/conf" & p=$!
+          for i in 1 2 3 4 5 6 7 8 9 10; do curl -fs http://localhost:5160/api/v1/status && break; sleep 1; done
+          curl -fs http://localhost:5160/ | grep -q Shrinkarr
+          kill $p || true
+
+  release:
+    name: Build and release
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    env:
+      VERSION: 0.1.${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: "1.24" }
+      - name: Windows details (name, version, icon)
+        run: |
+          go install github.com/tc-hib/go-winres@v0.3.3
+          go-winres make --in build/winres/winres.json --out cmd/shrinkarr/rsrc --arch amd64 --file-version "${VERSION}.0" --product-version "${VERSION}.0"
+      - name: Build
+        run: |
+          mkdir -p out/ffmpeg dist tmp
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-X github.com/FiTH-g1gGLe/shrinkarr/internal/app.Version=${VERSION}" -o out/shrinkarr.exe ./cmd/shrinkarr
+          cd tmp
+          f=ffmpeg-n8.1-latest-win64-gpl-8.1.zip
+          curl -fsSLO "$FFMPEG/checksums.sha256" && curl -fsSLO "$FFMPEG/$f"
+          grep " $f\$" checksums.sha256 | sha256sum -c -
+          unzip -q "$f"
+          cp */bin/ffmpeg.exe */bin/ffprobe.exe ../out/ffmpeg/
+          cp */LICENSE.txt ../out/ffmpeg/FFMPEG-LICENSE.txt
+          cd .. && cp README.md LICENSE out/
+          cd out && zip -9 -q -r ../dist/Shrinkarr-Windows.zip .
+          cd ../dist && sha256sum Shrinkarr-Windows.zip > SHA256SUMS.txt && ls -la
+      - name: Publish
+        env: { GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}" }
+        run: |
+          { echo "## What's new"; git log -1 --format=%s; git log -1 --format=%b | grep -E '^- ' | head -10 || true; echo; echo "Download **Shrinkarr-Windows.zip**, unzip all of it, and double-click shrinkarr.exe."; } > notes.txt
+          gh release create "v${VERSION}" dist/Shrinkarr-Windows.zip dist/SHA256SUMS.txt --title "Shrinkarr ${VERSION}" --notes-file notes.txt --target "${GITHUB_SHA}" --latest

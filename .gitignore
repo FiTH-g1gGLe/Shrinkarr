@@ -1,0 +1,5 @@
+/dist/
+*.exe
+/shrinkarr
+/shrinkarr-fake
+cmd/shrinkarr/*.syso
