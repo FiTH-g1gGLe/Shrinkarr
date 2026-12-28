@@ -49,6 +49,11 @@ type Settings struct {
 	Paused     bool   `json:"paused"`
 	// Protect keeps our custom format in Radarr and Sonarr.
 	Protect bool `json:"protect"`
+
+	EnglishOnly bool `json:"englishOnly"` // keep only English sound and subtitles
+	DeleteNow   bool `json:"deleteNow"`   // delete originals once the new file is in and seen
+	FetchSubs   bool `json:"fetchSubs"`   // ask Plex for missing English subtitles
+	FindEnglish bool `json:"findEnglish"` // ask Radarr/Sonarr for a copy with English sound
 }
 
 type Arr struct {
@@ -86,18 +91,22 @@ type File struct {
 	FirstSeen int64      `json:"firstSeen,omitempty"` // 0 = there since the first scan
 	Info      media.Info `json:"info"`
 	// What it is, from Radarr or Sonarr.
-	App    string `json:"app,omitempty"`
-	ArrID  int    `json:"arrId,omitempty"`
-	Title  string `json:"title,omitempty"`
-	Year   int    `json:"year,omitempty"`
-	Poster string `json:"poster,omitempty"`
+	App     string `json:"app,omitempty"`
+	ArrID   int    `json:"arrId,omitempty"`
+	Title   string `json:"title,omitempty"`
+	Year    int    `json:"year,omitempty"`
+	Poster  string `json:"poster,omitempty"`
+	Lang    string `json:"lang,omitempty"`    // the title's own language, such as "Korean"
+	SideSub bool   `json:"sideSub,omitempty"` // English or unlabelled subtitles in a file next to it
 }
 
 // Mark remembers a decision about a file, so it isn't tested again and again.
 type Mark struct {
 	Never  bool   `json:"never,omitempty"` // the owner said never touch
 	Reason string `json:"reason,omitempty"`
-	Size   int64  `json:"size,omitempty"` // only holds for this exact file
+	Whole  bool   `json:"whole,omitempty"` // no converting and no tidying
+	Tidy   bool   `json:"tidy,omitempty"`  // no tidying
+	Size   int64  `json:"size,omitempty"`  // only holds for this exact file
 	Mtime  int64  `json:"mtime,omitempty"`
 }
 
@@ -128,6 +137,8 @@ type Job struct {
 	Poster   string    `json:"poster,omitempty"`
 	App      string    `json:"app,omitempty"`
 	ArrID    int       `json:"arrId,omitempty"`
+	Lang     string    `json:"lang,omitempty"`   // the title's own language
+	InPlex   bool      `json:"inPlex,omitempty"` // Plex had the original
 	OldGroup string    `json:"oldGroup,omitempty"`
 	Manual   bool      `json:"manual"`
 	Stage    string    `json:"stage"`
@@ -145,6 +156,9 @@ type Job struct {
 	Info    media.Info        `json:"info"`
 	Method  string            `json:"method,omitempty"`
 	Test    *media.TestResult `json:"test,omitempty"`
+	Tidy    bool              `json:"tidy,omitempty"`    // only drops tracks: the picture isn't touched
+	Tracks  string            `json:"tracks,omitempty"`  // what's being dropped, in words
+	Foreign bool              `json:"foreign,omitempty"` // the title's own language is being dropped
 	Seconds float64           `json:"seconds,omitempty"` // how long the conversion took
 
 	HoldUntil time.Time `json:"holdUntil,omitzero"`
@@ -174,6 +188,15 @@ type Main struct {
 	Marks    map[string]Mark `json:"marks"`
 	Events   []Event         `json:"events"`
 	LastScan time.Time       `json:"lastScan"`
+	// When Shrinkarr last asked for something, and how it went.
+	SubAsks  map[string]Ask `json:"subAsks,omitempty"`
+	CopyAsks map[string]Ask `json:"copyAsks,omitempty"`
+}
+
+type Ask struct {
+	At   time.Time `json:"at"`
+	Note string    `json:"note"`
+	Got  bool      `json:"got,omitempty"`
 }
 
 type Jobs struct {
@@ -198,12 +221,19 @@ func Open(dir string) (*Store, error) {
 	}
 	s := &Store{dir: dir, lib: map[string]File{}}
 	s.main.Settings = Settings{ClientID: "shrinkarr-" + RandomToken(12), Accent: "teal", Theme: "navy", Rules: media.DefaultRules(),
-		Method: "auto", Review: true, From: 0, To: 8, PauseFor: "transcode", SettleDays: 3, HoldDays: 14, HoldCapGB: 1000, MinFreeGB: 100, Folders: []string{}}
+		Method: "auto", Review: true, From: 0, To: 8, PauseFor: "transcode", SettleDays: 3, HoldDays: 14, HoldCapGB: 1000, MinFreeGB: 100, Folders: []string{},
+		EnglishOnly: true, DeleteNow: true, FetchSubs: true, FindEnglish: true}
 	if err := load(s.file("shrinkarr.json"), &s.main); err != nil {
 		return nil, err
 	}
 	if s.main.Marks == nil {
 		s.main.Marks = map[string]Mark{}
+	}
+	if s.main.SubAsks == nil {
+		s.main.SubAsks = map[string]Ask{}
+	}
+	if s.main.CopyAsks == nil {
+		s.main.CopyAsks = map[string]Ask{}
 	}
 	if err := load(s.file("jobs.json"), &s.jobs); err != nil {
 		return nil, err // never guess about half-finished swaps

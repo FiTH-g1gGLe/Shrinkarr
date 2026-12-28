@@ -296,11 +296,11 @@ func (a *App) hHome(w http.ResponseWriter, r *http.Request) {
 		Count int   `json:"count"`
 		Size  int64 `json:"size"`
 	}
-	acts := map[string]*sum{media.Convert: {}, media.Leave: {}, media.Look: {}}
+	acts := map[string]*sum{media.Convert: {}, media.Leave: {}, media.Look: {}, media.Tidy: {}}
 	kinds := map[string]*sum{}
 	var total, could int64
 	rows := a.rows()
-	noDolby := 0
+	noDolby, noEnglish, noSubs := 0, 0, 0
 	for _, x := range rows {
 		total += x.Size
 		could += x.Saving
@@ -308,6 +308,12 @@ func (a *App) hHome(w http.ResponseWriter, r *http.Request) {
 		acts[x.Action].Size += x.Size
 		if x.NeedsDolby {
 			noDolby++
+		}
+		if x.NoEnglish {
+			noEnglish++
+		}
+		if x.NoSubs {
+			noSubs++
 		}
 		k := strings.TrimSpace(x.Res + " " + x.Codec)
 		if x.Res == "" {
@@ -359,7 +365,7 @@ func (a *App) hHome(w http.ResponseWriter, r *http.Request) {
 	a.mu.Lock()
 	live, scan := a.live, a.scan
 	a.mu.Unlock()
-	out := map[string]any{"files": len(rows), "total": total, "could": could, "actions": acts, "kinds": ks, "noDolby": noDolby, "saved": saved, "held": held,
+	out := map[string]any{"files": len(rows), "total": total, "could": could, "actions": acts, "kinds": ks, "noDolby": noDolby, "noEnglish": noEnglish, "noSubs": noSubs, "saved": saved, "held": held,
 		"done": done, "review": review, "warnings": warn, "next": next, "nextCount": n, "live": live, "scan": scan, "paused": a.Store.Settings().Paused, "auto": a.Store.Settings().Auto}
 	if live.JobID != 0 {
 		out["job"] = a.Store.Job(live.JobID)
@@ -377,8 +383,20 @@ func (a *App) hLibrary(w http.ResponseWriter, r *http.Request) {
 	out := []Row{}
 	for _, x := range a.rows() {
 		switch show {
-		case media.Convert, media.Leave, media.Look:
+		case media.Convert, media.Tidy, media.Leave, media.Look:
 			if x.Action != show {
+				continue
+			}
+		case "noenglish":
+			if !x.NoEnglish {
+				continue
+			}
+		case "nosubs":
+			if !x.NoSubs {
+				continue
+			}
+		case "unlabelled":
+			if !x.Unlabelled {
 				continue
 			}
 		case "dolby":
@@ -451,6 +469,36 @@ func (a *App) hNever(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ok(w)
+}
+
+// hFind asks for what a file is missing: subtitles, or a copy with English sound.
+func (a *App) hFind(w http.ResponseWriter, r *http.Request) {
+	var b struct{ Path, What string }
+	if err := readJSON(r, &b); err != nil {
+		fail(w, err)
+		return
+	}
+	x, err := a.findRow(b.Path)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+	defer cancel()
+	note := ""
+	switch b.What {
+	case "subs":
+		note, err = a.getSubs(ctx, x)
+	case "copy":
+		note, err = a.askCopy(ctx, x)
+	default:
+		err = userErr("Unknown request.")
+	}
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]string{"note": note})
 }
 
 func (a *App) hScan(w http.ResponseWriter, r *http.Request) {
@@ -561,7 +609,7 @@ func (a *App) hJobAction(w http.ResponseWriter, r *http.Request) {
 		} else {
 			a.dropWork(j)
 			if j.Stage == store.Review {
-				a.mark(j, "You kept the original")
+				a.mark(j, "You kept the original", true)
 			}
 			err = a.Store.UpdateJob(id, func(x *store.Job) { x.Stage, x.Note, x.Ended = store.Left, "You kept the original", time.Now() })
 		}
@@ -635,15 +683,21 @@ func (a *App) hSettings(w http.ResponseWriter, r *http.Request) {
 	a.mu.Lock()
 	intel := a.intel
 	a.mu.Unlock()
-	n := len(a.jobs(func(j *store.Job) bool { return j.Stage == store.Done }))
+	n := a.converted()
 	writeJSON(w, 200, map[string]any{"username": s.Username, "accent": s.Accent, "theme": s.Theme, "folders": s.Folders, "rules": s.Rules, "method": s.Method, "auto": s.Auto,
 		"review": s.Review, "from": s.From, "to": s.To, "pauseFor": s.PauseFor, "settleDays": s.SettleDays, "holdDays": s.HoldDays, "holdCapGB": s.HoldCapGB, "minFreeGB": s.MinFreeGB,
 		"radarr": app(s.Radarr), "sonarr": app(s.Sonarr), "sabnzbd": app(s.SABnzbd), "protect": s.Protect, "intel": intel, "doneCount": n,
+		"englishOnly": s.EnglishOnly, "deleteNow": s.DeleteNow, "fetchSubs": s.FetchSubs, "findEnglish": s.FindEnglish,
 		"discord": map[string]any{"enabled": s.Discord.Enabled, "hasWebhook": s.Discord.WebhookURL != "", "hint": s.Discord.WebhookURL.Masked()},
 		"plex":    map[string]any{"linked": s.Plex.AccountID != 0, "serverName": s.Plex.ServerName, "url": s.Plex.URL}})
 }
 
 const autoNeeds = 3
+
+// converted counts real conversions: tidied files say nothing about picture quality.
+func (a *App) converted() int {
+	return len(a.jobs(func(j *store.Job) bool { return j.Stage == store.Done && !j.Tidy }))
+}
 
 func (a *App) hSave(w http.ResponseWriter, r *http.Request) {
 	var err error
@@ -771,7 +825,7 @@ func (a *App) saveConvert(b store.Settings) error {
 	}
 	now := a.Store.Settings()
 	if b.Auto && !now.Auto || !b.Review && now.Review {
-		if n := len(a.jobs(func(j *store.Job) bool { return j.Stage == store.Done })); n < autoNeeds {
+		if n := a.converted(); n < autoNeeds {
 			return userErr("Convert and approve " + itoa(autoNeeds) + " titles yourself first, so you know you like the results. So far: " + itoa(n) + ".")
 		}
 		if (now.Radarr.Ready() || now.Sonarr.Ready()) && !now.Protect {
@@ -781,6 +835,7 @@ func (a *App) saveConvert(b store.Settings) error {
 	return a.set(func(s *store.Settings) error {
 		s.Rules, s.Method, s.Auto, s.Review, s.From, s.To, s.PauseFor = b.Rules, b.Method, b.Auto, b.Review, b.From, b.To, b.PauseFor
 		s.SettleDays, s.HoldDays, s.HoldCapGB, s.MinFreeGB = b.SettleDays, b.HoldDays, b.HoldCapGB, b.MinFreeGB
+		s.EnglishOnly, s.DeleteNow, s.FetchSubs, s.FindEnglish = b.EnglishOnly, b.DeleteNow, b.FetchSubs, b.FindEnglish
 		return nil
 	})
 }

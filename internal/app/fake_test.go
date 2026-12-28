@@ -24,6 +24,8 @@ type fakeArr struct {
 	busy     bool
 	rescans  int
 	noEditor bool
+	lang     string
+	commands []string
 }
 
 func newFakeArr(t *testing.T, dir string) *fakeArr {
@@ -65,7 +67,7 @@ func (f *fakeArr) serve(w http.ResponseWriter, r *http.Request) {
 	case p == "/rootfolder":
 		out([]any{map[string]any{"path": filepath.Dir(f.dir)}})
 	case p == "/movie":
-		out([]any{map[string]any{"id": 5, "title": "Test Film", "year": 2020, "path": f.dir, "images": []any{map[string]any{"coverType": "poster", "remoteUrl": "https://image.tmdb.org/t/p/original/x.jpg"}}}})
+		out([]any{map[string]any{"id": 5, "title": "Test Film", "year": 2020, "path": f.dir, "originalLanguage": map[string]any{"name": f.lang}, "images": []any{map[string]any{"coverType": "poster", "remoteUrl": "https://image.tmdb.org/t/p/original/x.jpg"}}}})
 	case p == "/queue":
 		rec := []any{}
 		if f.busy {
@@ -91,6 +93,7 @@ func (f *fakeArr) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		out(f.file)
 	case p == "/command":
+		f.commands = append(f.commands, body["name"].(string))
 		f.rescans++
 		f.rescan()
 		out(map[string]any{"id": 1, "status": "completed"})
@@ -125,6 +128,28 @@ type fakePlex struct {
 	transcode bool
 	down      bool
 	scans     []string
+	items     bool // has an item for the film
+	stale     bool // hasn't noticed the change yet
+	hasSubs   bool
+	noneFound bool
+	got       []string
+}
+
+func (f *fakePlex) item() map[string]any {
+	part := map[string]any{}
+	_ = filepath.Walk(f.root, func(p string, st os.FileInfo, err error) error {
+		if err == nil && !st.IsDir() && strings.Contains(filepath.Ext(p), ".m") {
+			part["file"], part["size"] = p, st.Size()
+		}
+		return nil
+	})
+	if f.stale {
+		part["size"] = 1
+	}
+	if f.hasSubs {
+		part["Stream"] = []any{map[string]any{"streamType": 3, "languageCode": "eng"}}
+	}
+	return map[string]any{"ratingKey": "42", "title": "Test Film", "Media": []any{map[string]any{"Part": []any{part}}}}
 }
 
 func newFakePlex(t *testing.T, root string) *fakePlex {
@@ -146,6 +171,15 @@ func newFakePlex(t *testing.T, root string) *fakePlex {
 			mc["Metadata"] = []any{map[string]any{"title": "Something", "Media": []any{map[string]any{"Part": []any{map[string]any{"file": f.watching}}}}, "TranscodeSession": map[string]any{"videoDecision": d}}}
 		case r.URL.Path == "/library/sections":
 			mc["Directory"] = []any{map[string]any{"key": "1", "type": "movie", "title": "Films", "Location": []any{map[string]any{"path": f.root}}}}
+		case r.URL.Path == "/library/sections/1/all" && f.items, r.URL.Path == "/library/metadata/42":
+			mc["Metadata"] = []any{f.item()}
+		case r.URL.Path == "/library/metadata/42/subtitles" && r.Method == "PUT":
+			f.got = append(f.got, r.URL.Query().Get("key"))
+			return
+		case r.URL.Path == "/library/metadata/42/subtitles" && !f.noneFound:
+			mc["Stream"] = []any{map[string]any{"streamType": 3, "key": "/popular", "languageCode": "eng", "score": 900},
+				map[string]any{"streamType": 3, "key": "/exact", "languageCode": "eng", "score": 5, "perfectMatch": "1"},
+				map[string]any{"streamType": 3, "key": "/french", "languageCode": "fre", "score": 9000}}
 		case strings.HasSuffix(r.URL.Path, "/refresh"):
 			f.scans = append(f.scans, r.URL.Query().Get("path"))
 			return

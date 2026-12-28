@@ -24,10 +24,13 @@ const (
 
 // Title is a film or show, enough to label files and find their folder.
 type Title struct {
-	ID     int    `json:"id"`
-	Title  string `json:"title"`
-	Year   int    `json:"year"`
-	Path   string `json:"path"`
+	ID    int    `json:"id"`
+	Title string `json:"title"`
+	Year  int    `json:"year"`
+	Path  string `json:"path"`
+	Lang  struct {
+		Name string `json:"name"`
+	} `json:"originalLanguage"`
 	Images []struct {
 		Type string `json:"coverType"`
 		URL  string `json:"remoteUrl"`
@@ -171,6 +174,28 @@ func (c *Client) Busy(ctx context.Context, id int) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// Search asks for another copy of a film or episode. Radarr and Sonarr decide
+// what to fetch, by their own rules. Nothing here touches the copy you have.
+func (c *Client) Search(ctx context.Context, id, season, episode int) error {
+	if c.Name != "Sonarr" {
+		return c.Command(ctx, obj{"name": "MoviesSearch", "movieIds": []int{id}})
+	}
+	var eps []struct {
+		ID      int `json:"id"`
+		Season  int `json:"seasonNumber"`
+		Episode int `json:"episodeNumber"`
+	}
+	if err := c.GetJSON(ctx, fmt.Sprintf("/episode?seriesId=%d", id), &eps); err != nil {
+		return err
+	}
+	for _, e := range eps {
+		if e.Season == season && e.Episode == episode {
+			return c.Command(ctx, obj{"name": "EpisodeSearch", "episodeIds": []int{e.ID}})
+		}
+	}
+	return errors.New("Sonarr doesn't know that episode")
 }
 
 // ---------- re-download protection ----------

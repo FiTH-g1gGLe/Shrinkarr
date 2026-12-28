@@ -28,22 +28,26 @@ func (a *App) setLive(fn func(*Live)) { a.mu.Lock(); defer a.mu.Unlock(); fn(&a.
 
 // Add puts a file in the queue.
 func (a *App) Add(path string, manual bool) (*store.Job, error) {
-	var f store.File
-	a.Store.ReadLib(func(l map[string]store.File) { f = l[path] })
-	if f.Path == "" {
+	f, err := a.findRow(path)
+	if err != nil {
 		return nil, userErr("That file isn't in the library. Scan again first.")
 	}
 	if f.Info.Err != "" {
 		return nil, userErr("That file can't be read, so it can't be converted.")
 	}
-	v := media.Decide(f.Info, f.Size, a.Store.Settings().Rules)
-	if f.Info.HDR != "" || f.Info.Interlaced || f.Info.Ours || media.Res(f.Info.Width, f.Info.Height) == "4K" {
-		return nil, userErr(v.Reason + ".")
+	tidy := f.Action == media.Tidy
+	if f.JobID != 0 {
+		return nil, userErr("That's already in the queue.")
 	}
-	j := &store.Job{Path: path, Root: f.Root, Title: titleOf(f), Label: label(path), Year: f.Year, Poster: f.Poster, App: f.App, ArrID: f.ArrID,
+	if tidy {
+		// Only tracks go, so it doesn't matter what the picture is.
+	} else if f.Info.HDR != "" || f.Info.Interlaced || f.Info.Ours || media.Res(f.Info.Width, f.Info.Height) == "4K" {
+		return nil, userErr(f.Reason + ".")
+	}
+	j := &store.Job{Path: path, Root: f.Root, Title: titleOf(f.File), Lang: f.Lang, Tidy: tidy, Label: label(path), Year: f.Year, Poster: f.Poster, App: f.App, ArrID: f.ArrID,
 		Manual: manual, Stage: store.Waiting, Added: time.Now(), Size: f.Size, Mtime: f.Mtime, Info: f.Info}
 	var dup bool
-	err := a.Store.UpdateJobs(func(d *store.Jobs) {
+	err = a.Store.UpdateJobs(func(d *store.Jobs) {
 		for _, x := range d.List {
 			dup = dup || x.Open() && x.Path == path
 		}
@@ -172,7 +176,7 @@ func (a *App) heldBytes() (n int64) {
 func (a *App) candidates() []Row {
 	var out []Row
 	for _, r := range a.rows() {
-		if r.Action == media.Convert && r.Settled && r.JobID == 0 {
+		if (r.Action == media.Convert || r.Action == media.Tidy) && r.Settled && r.JobID == 0 {
 			out = append(out, r)
 		}
 	}
@@ -251,7 +255,7 @@ func (a *App) process(id int) {
 		_ = a.Store.UpdateJob(id, func(x *store.Job) { x.Stage, x.Note = store.Waiting, w.msg })
 	default:
 		_ = a.Store.UpdateJob(id, func(x *store.Job) { x.Stage, x.Note, x.Ended = store.Failed, sentence(err.Error()), time.Now() })
-		a.mark(j, "The last try failed: "+err.Error())
+		a.mark(j, "The last try failed: "+err.Error(), true)
 		a.warn(j.Title+" "+j.Label, err.Error()+". Your original hasn't been touched.")
 		a.failStop()
 	}
@@ -280,9 +284,10 @@ func (a *App) failStop() {
 	a.warn("Paused", "Three conversions failed in a row, so everything has been paused until you've had a look")
 }
 
-func (a *App) mark(j *store.Job, why string) {
+// mark stops a file being picked again. whole also rules out tidying its tracks.
+func (a *App) mark(j *store.Job, why string, whole bool) {
 	_ = a.Store.Update(func(m *store.Main) error {
-		m.Marks[j.Path] = store.Mark{Reason: why, Size: j.Size, Mtime: j.Mtime}
+		m.Marks[j.Path] = store.Mark{Reason: why, Size: j.Size, Mtime: j.Mtime, Tidy: j.Tidy, Whole: whole}
 		return nil
 	})
 }
@@ -335,10 +340,15 @@ func (a *App) convert(ctx context.Context, j *store.Job) error {
 	if err := a.inUse(ctx, j); err != nil {
 		return err
 	}
-	kind, err := a.method()
-	if err != nil {
-		return err
+	kind := ""
+	if !j.Tidy {
+		var err error
+		if kind, err = a.method(); err != nil {
+			return err
+		}
 	}
+	plan := media.PlanTracks(j.Info, s.EnglishOnly)
+	drops := plan.Drops(j.Info.Duration)
 	dir, err := place(j.Root)
 	if err != nil {
 		return fmt.Errorf("couldn't make Shrinkarr's working folder: %w", err)
@@ -351,8 +361,14 @@ func (a *App) convert(ctx context.Context, j *store.Job) error {
 		return err
 	}
 	j.Work, j.Method = filepath.Join(work, "new.mkv"), kind
-	if err := a.Store.UpdateJob(j.ID, func(x *store.Job) { x.Work, x.Method, x.Started, x.Test = j.Work, kind, time.Now(), nil }); err != nil {
+	if err := a.Store.UpdateJob(j.ID, func(x *store.Job) {
+		x.Work, x.Method, x.Started, x.Test = j.Work, kind, time.Now(), nil
+		x.Tracks, x.Foreign = plan.Text(), plan.LosesOriginal(j.Lang)
+	}); err != nil {
 		return err
+	}
+	if j.Tidy {
+		return a.tidyUp(ctx, j, plan)
 	}
 	a.logf("job %d: testing %s (%s)", j.ID, j.Path, kind)
 	p := a.stage(j, store.Testing)
@@ -361,8 +377,17 @@ func (a *App) convert(ctx context.Context, j *store.Job) error {
 		return err
 	}
 	leave := func(why string) error {
+		a.mark(j, why, false)
+		if v := media.TidyOnly(j.Info, j.Size, plan); v.Action == media.Tidy { // the extra tracks can still go
+			a.logf("job %d: the picture stays (%s), removing extra tracks", j.ID, why)
+			_ = os.Remove(j.Work)
+			j.Tidy, j.Method = true, ""
+			if err := a.Store.UpdateJob(j.ID, func(x *store.Job) { x.Tidy, x.Method, x.Test = true, "", nil }); err != nil {
+				return err
+			}
+			return a.tidyUp(ctx, j, plan)
+		}
 		a.dropWork(j)
-		a.mark(j, why)
 		a.logf("job %d: left alone: %s", j.ID, why)
 		return a.Store.UpdateJob(j.ID, func(x *store.Job) { x.Stage, x.Note, x.Test, x.Ended = store.Left, why, res, time.Now() })
 	}
@@ -379,7 +404,7 @@ func (a *App) convert(ctx context.Context, j *store.Job) error {
 	a.logf("job %d: converting at quality %d (score %.1f, detail %.0f%%)", j.ID, res.Best.Q, res.Best.VMAF, res.Best.Detail)
 	p = a.stage(j, store.Converting)
 	start := time.Now()
-	frames, err := a.Tools.Convert(ctx, &a.hold, j.Path, j.Work, j.Info, media.Encoder{Kind: kind, Q: res.Best.Q}, p)
+	frames, err := a.Tools.Convert(ctx, &a.hold, j.Path, j.Work, j.Info, plan, s.EnglishOnly, media.Encoder{Kind: kind, Q: res.Best.Q}, p)
 	if err != nil {
 		return err
 	}
@@ -389,15 +414,44 @@ func (a *App) convert(ctx context.Context, j *store.Job) error {
 		return err
 	}
 	p = a.stage(j, store.Checking)
-	if _, err := a.Tools.Check(ctx, &a.hold, j.Work, st.Size(), j.Info, frames, p); err != nil {
+	if _, err := a.Tools.Check(ctx, &a.hold, j.Work, st.Size(), j.Info, plan, frames, p); err != nil {
 		return err
 	}
 	if err := a.unchanged(j); err != nil {
 		return err
 	}
-	if pct := (1 - float64(st.Size())/float64(j.Size)) * 100; pct < s.Rules.MinSavePct {
+	if pct := (1 - float64(st.Size())/float64(j.Size-drops)) * 100; pct < s.Rules.MinSavePct {
 		return leave(fmt.Sprintf("It only came out %.0f%% smaller", max(pct, 0)))
 	}
+	return a.finished(j, st, secs)
+}
+
+// tidyUp makes a copy with only the wanted tracks. Nothing is re-encoded.
+func (a *App) tidyUp(ctx context.Context, j *store.Job, plan media.Plan) error {
+	a.logf("job %d: %s: %s", j.ID, plan.Text(), j.Path)
+	p := a.stage(j, store.Converting)
+	start := time.Now()
+	if err := a.Tools.TidyFile(ctx, &a.hold, j.Path, j.Work, j.Info, plan, p); err != nil {
+		return err
+	}
+	secs := time.Since(start).Seconds()
+	st, err := os.Stat(j.Work)
+	if err != nil {
+		return err
+	}
+	p = a.stage(j, store.Checking)
+	if _, err := a.Tools.CheckTidy(ctx, &a.hold, j.Path, j.Work, st.Size(), j.Info, plan, p); err != nil {
+		return err
+	}
+	if err := a.unchanged(j); err != nil {
+		return err
+	}
+	return a.finished(j, st, secs)
+}
+
+// finished hands a checked file over: to the owner, or straight to the swap.
+func (a *App) finished(j *store.Job, st os.FileInfo, secs float64) error {
+	s := a.Store.Settings()
 	if err := a.Store.UpdateJob(j.ID, func(x *store.Job) {
 		x.Stage, x.NewSize, x.NewTime, x.Seconds, x.Approved = store.Review, st.Size(), st.ModTime().Unix(), secs, !s.Review
 	}); err != nil {

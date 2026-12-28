@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -317,7 +318,9 @@ type Item struct {
 		AudioChannels   int    `json:"audioChannels"`
 		VideoDynamic    string `json:"videoDynamicRangeType,omitempty"`
 		Part            []struct {
-			File string `json:"file"`
+			File   string   `json:"file"`
+			Size   int64    `json:"size"`
+			Stream []Stream `json:"Stream,omitempty"`
 		} `json:"Part,omitempty"`
 	} `json:"Media,omitempty"`
 	LibrarySectionID int `json:"librarySectionID,omitempty"`
@@ -681,4 +684,83 @@ func (s *Server) Sessions(ctx context.Context) ([]Playing, error) {
 		out = append(out, p)
 	}
 	return out, nil
+}
+
+// ---------- subtitles ----------
+
+// flag reads Plex's yes/no answers, which come as true, 1 or "1".
+type flag bool
+
+func (f *flag) UnmarshalJSON(b []byte) error {
+	s := strings.Trim(string(b), `"`)
+	*f = s == "1" || s == "true"
+	return nil
+}
+
+// Stream is a track, or a subtitle Plex could download.
+type Stream struct {
+	Type     int     `json:"streamType"` // 3 = subtitles
+	Key      string  `json:"key"`
+	Codec    string  `json:"codec"`
+	Lang     string  `json:"languageCode"`
+	Tag      string  `json:"languageTag"`
+	Title    string  `json:"title"`
+	Forced   flag    `json:"forced"`
+	SDH      flag    `json:"hearingImpaired"`
+	Perfect  flag    `json:"perfectMatch"` // made for this exact file
+	Score    float64 `json:"score"`
+	Provider string  `json:"providerTitle"`
+}
+
+func (s Stream) English() bool {
+	return strings.EqualFold(s.Lang, "eng") || strings.EqualFold(s.Lang, "en") || strings.HasPrefix(strings.ToLower(s.Tag), "en")
+}
+
+// EnglishSubs reports whether Plex already has full English subtitles for it.
+func (it Item) EnglishSubs() bool {
+	for _, m := range it.Media {
+		for _, p := range m.Part {
+			for _, s := range p.Stream {
+				if s.Type == 3 && s.English() && !bool(s.Forced) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// FindSubs searches for English subtitles to download, best first.
+func (s *Server) FindSubs(ctx context.Context, ratingKey string) ([]Stream, error) {
+	var c struct {
+		MediaContainer struct {
+			Stream   []Stream `json:"Stream"`
+			Metadata []Stream `json:"Metadata"`
+		} `json:"MediaContainer"`
+	}
+	if err := s.get(ctx, "/library/metadata/"+url.PathEscape(ratingKey)+"/subtitles?language=en&hearingImpaired=0&forced=3", 0, 0, &c); err != nil {
+		return nil, err
+	}
+	var out []Stream
+	for _, x := range append(c.MediaContainer.Stream, c.MediaContainer.Metadata...) {
+		if x.Key != "" && !bool(x.Forced) && (x.English() || x.Lang == "" && x.Tag == "") {
+			out = append(out, x)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if a.Perfect != b.Perfect {
+			return bool(a.Perfect)
+		}
+		if a.SDH != b.SDH {
+			return !bool(a.SDH)
+		}
+		return a.Score > b.Score
+	})
+	return out, nil
+}
+
+// GetSubs tells Plex to download one of them. Plex does it in its own time.
+func (s *Server) GetSubs(ctx context.Context, ratingKey string, x Stream) error {
+	return s.put(ctx, "/library/metadata/"+url.PathEscape(ratingKey)+"/subtitles?key="+url.QueryEscape(x.Key))
 }

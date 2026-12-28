@@ -18,11 +18,15 @@
 | --- | --- |
 | **Look** | Reads every file and says what it would do, and why. Good files are left alone. |
 | **Test** | Converts short samples and scores them. Picks the smallest version that passes for picture, worst moments and fine detail. If nothing passes, the file is left alone. |
-| **Convert** | Makes a new H.265 file in a separate folder. Sound, subtitles, chapters and fonts are copied untouched. A Dolby Digital Plus track is added if there isn't one that suits TV speakers. |
+| **Convert** | Makes a new H.265 file in a separate folder. The best English sound, English subtitles, chapters and fonts are copied untouched; other languages, commentary and audio description are dropped. A Dolby Digital Plus track is added if there isn't one that suits TV speakers. |
 | **Check** | Plays the whole new file through and compares its length, frames and tracks. |
 | **Your OK** | Shows before and after, side by side. You can turn this off later. |
 | **Swap** | Moves the original into a holding folder and the new file into its place, then tells Radarr or Sonarr and Plex. |
-| **Hold** | Keeps the original for 14 days, with an Undo button. |
+| **Clear up** | Deletes the original once Radarr or Sonarr and Plex have all seen the new file. Turn this off to keep originals for 14 days with an Undo button. Foreign films that lose their own language are always kept that long. |
+
+Files that don't need shrinking still get their extra tracks removed. The picture and the sound that stays are copied bit for bit, and that's checked.
+
+**No English sound?** The original sound stays, with English subtitles switched on. If the title is an English one, Shrinkarr asks Radarr or Sonarr to look for another copy. **No English subtitles?** It asks Plex to download some.
 
 It pauses while Plex is converting for someone or SABnzbd is unpacking, and never swaps a file that's being watched.
 

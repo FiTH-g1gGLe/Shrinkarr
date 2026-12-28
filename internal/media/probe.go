@@ -14,8 +14,12 @@ import (
 // Tag is written into every file Shrinkarr makes, so it never converts one twice.
 const Tag = "SHRINKARR"
 
+// InfoVersion goes up when we learn more about files, so they're read again.
+const InfoVersion = 2
+
 // Info is what we learn about one file. Rates are bits per second.
 type Info struct {
+	V           int     `json:"v,omitempty"` // see InfoVersion
 	Codec       string  `json:"codec,omitempty"`
 	VideoIndex  int     `json:"videoIndex,omitempty"`
 	Width       int     `json:"width,omitempty"`
@@ -30,6 +34,8 @@ type Info struct {
 	Subs        []Sub   `json:"subs,omitempty"`
 	Attachments int     `json:"attachments,omitempty"`
 	Ours        bool    `json:"ours,omitempty"`
+	Tidied      bool    `json:"tidied,omitempty"`
+	Start       float64 `json:"start,omitempty"` // when the picture starts, in seconds
 	Err         string  `json:"err,omitempty"`
 }
 
@@ -42,11 +48,18 @@ type Audio struct {
 	Title    string  `json:"title,omitempty"`
 	Default  bool    `json:"default,omitempty"`
 	Rate     float64 `json:"rate"`
+	Extra    bool    `json:"extra,omitempty"` // commentary or audio description
+	Start    float64 `json:"start,omitempty"`
 }
 
 type Sub struct {
-	Index int    `json:"index"`
-	Codec string `json:"codec"`
+	Index   int    `json:"index"`
+	Codec   string `json:"codec"`
+	Lang    string `json:"lang,omitempty"`
+	Title   string `json:"title,omitempty"`
+	Default bool   `json:"default,omitempty"`
+	Forced  bool   `json:"forced,omitempty"`
+	SDH     bool   `json:"sdh,omitempty"`
 }
 
 type ffStream struct {
@@ -61,6 +74,7 @@ type ffStream struct {
 	FPS         string            `json:"avg_frame_rate"`
 	Field       string            `json:"field_order"`
 	Transfer    string            `json:"color_transfer"`
+	StartTime   string            `json:"start_time"`
 	BitRate     string            `json:"bit_rate"`
 	Channels    int               `json:"channels"`
 	Tags        map[string]string `json:"tags"`
@@ -95,9 +109,10 @@ func parseProbe(raw []byte, size int64) Info {
 	if err := json.Unmarshal(raw, &o); err != nil {
 		return Info{Err: "FFprobe gave an unexpected answer"}
 	}
-	in := Info{Duration: num(o.Format.Duration), VideoIndex: -1}
+	in := Info{V: InfoVersion, Duration: num(o.Format.Duration), VideoIndex: -1}
 	for k := range o.Format.Tags {
 		in.Ours = in.Ours || strings.EqualFold(k, Tag)
+		in.Tidied = in.Tidied || strings.EqualFold(k, TidyTag)
 	}
 	var v *ffStream
 	var audioTotal float64
@@ -110,14 +125,16 @@ func parseProbe(raw []byte, size int64) Info {
 			}
 		case "audio":
 			a := Audio{Index: s.Index, Codec: s.Codec, Profile: s.Profile, Channels: s.Channels, Lang: s.Tags["language"],
-				Title: s.Tags["title"], Default: s.Disposition["default"] == 1, Rate: streamRate(s)}
+				Title: s.Tags["title"], Default: s.Disposition["default"] == 1, Rate: streamRate(s),
+				Extra: s.Disposition["comment"] == 1 || s.Disposition["visual_impaired"] == 1 || s.Disposition["descriptions"] == 1, Start: num(s.StartTime)}
 			if a.Rate == 0 {
 				a.Rate = guessAudioRate(a)
 			}
 			audioTotal += a.Rate
 			in.Audio = append(in.Audio, a)
 		case "subtitle":
-			in.Subs = append(in.Subs, Sub{Index: s.Index, Codec: s.Codec})
+			in.Subs = append(in.Subs, Sub{Index: s.Index, Codec: s.Codec, Lang: s.Tags["language"], Title: s.Tags["title"],
+				Default: s.Disposition["default"] == 1, Forced: s.Disposition["forced"] == 1, SDH: s.Disposition["hearing_impaired"] == 1})
 		case "attachment":
 			in.Attachments++
 		}
@@ -127,6 +144,7 @@ func parseProbe(raw []byte, size int64) Info {
 		return in
 	}
 	in.VideoIndex, in.Codec, in.Width, in.Height, in.FPS, in.Depth = v.Index, v.Codec, v.Width, v.Height, frac(v.FPS), 8
+	in.Start = num(v.StartTime)
 	if strings.Contains(v.PixFmt, "10") {
 		in.Depth = 10
 	} else if strings.Contains(v.PixFmt, "12") {

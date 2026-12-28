@@ -123,7 +123,8 @@ func findOwner(m map[string]owner, p string) (owner, bool) {
 func (a *App) doScan(ctx context.Context, s store.Settings) {
 	own, ownOK := a.owners(ctx)
 	found := map[string]store.File{}
-	var failed []string // places we couldn't see: keep what we knew about them
+	subs := map[string][]string{} // subtitle files in each folder
+	var failed []string           // places we couldn't see: keep what we knew about them
 	bad := func(p string) {
 		failed = append(failed, p)
 		a.scanSet(func(x *ScanStatus) {
@@ -149,6 +150,9 @@ func (a *App) doScan(ctx context.Context, s store.Settings) {
 					return fs.SkipDir
 				}
 				return nil
+			}
+			if subExt[strings.ToLower(filepath.Ext(p))] {
+				subs[filepath.Dir(p)] = append(subs[filepath.Dir(p)], d.Name())
 			}
 			if !d.Type().IsRegular() || !videoExt[strings.ToLower(filepath.Ext(p))] {
 				return nil
@@ -188,17 +192,18 @@ func (a *App) doScan(ctx context.Context, s store.Settings) {
 		}
 		for p, f := range found {
 			old, had := lib[p]
-			f.FirstSeen, f.App, f.ArrID, f.Title, f.Year, f.Poster = old.FirstSeen, old.App, old.ArrID, old.Title, old.Year, old.Poster
+			f.SideSub = sideSubs(p, subs[filepath.Dir(p)])
+			f.FirstSeen, f.App, f.ArrID, f.Title, f.Year, f.Poster, f.Lang = old.FirstSeen, old.App, old.ArrID, old.Title, old.Year, old.Poster, old.Lang
 			if o, ok := findOwner(own, p); ok {
-				f.App, f.ArrID, f.Title, f.Year, f.Poster = o.app, o.t.ID, o.t.Title, o.t.Year, o.t.Poster()
+				f.App, f.ArrID, f.Title, f.Year, f.Poster, f.Lang = o.app, o.t.ID, o.t.Title, o.t.Year, o.t.Poster(), o.t.Lang.Name
 			} else if ownOK[old.App] {
-				f.App, f.ArrID, f.Title, f.Year, f.Poster = "", 0, "", 0, ""
+				f.App, f.ArrID, f.Title, f.Year, f.Poster, f.Lang = "", 0, "", 0, "", ""
 			}
 			same := had && old.Size == f.Size && old.Mtime == f.Mtime
 			if !same && !first {
 				f.FirstSeen = time.Now().Unix()
 			}
-			if same && old.Info.Err == "" {
+			if same && old.Info.Err == "" && old.Info.V == media.InfoVersion {
 				f.Info = old.Info
 				lib[p] = f
 			} else {
@@ -286,6 +291,13 @@ type Row struct {
 	Settled bool    `json:"settled"`
 	JobID   int     `json:"jobId,omitempty"`
 	Mbps    float64 `json:"mbps"`
+	// What's missing, and what's been done about it.
+	NoEnglish  bool   `json:"noEnglish,omitempty"`
+	NoSubs     bool   `json:"noSubs,omitempty"`
+	Unlabelled bool   `json:"unlabelled,omitempty"`
+	Tracks     string `json:"tracks,omitempty"`
+	SubNote    string `json:"subNote,omitempty"`
+	CopyNote   string `json:"copyNote,omitempty"`
 }
 
 // titleKey is the same for every copy of one film or episode.
@@ -306,7 +318,7 @@ func (a *App) rows() []Row {
 			if j.Open() {
 				open[j.Path] = j.ID
 			}
-			if j.Stage == store.Done {
+			if j.Stage == store.Done && !j.Tidy {
 				done[titleKey(j.App, j.ArrID, j.Label, j.Final)] = true
 			}
 		}
@@ -317,19 +329,25 @@ func (a *App) rows() []Row {
 			marks[k] = v
 		}
 	})
+	subs, copies := a.asks(false), a.asks(true)
 	settle := time.Now().Add(-time.Duration(s.SettleDays) * 24 * time.Hour).Unix()
 	var out []Row
 	a.Store.ReadLib(func(lib map[string]store.File) {
 		out = make([]Row, 0, len(lib))
 		for _, f := range lib {
-			out = append(out, makeRow(f, s, open, done, marks, settle))
+			r := makeRow(f, s, open, done, marks, settle)
+			x := subs[f.Path]
+			r.SubNote, r.CopyNote = x.Note, copies[f.Path].Note
+			r.NoSubs = r.NoSubs && !x.Got
+			out = append(out, r)
 		}
 	})
 	return out
 }
 
 func makeRow(f store.File, s store.Settings, open map[string]int, done map[string]bool, marks map[string]store.Mark, settle int64) Row {
-	r := Row{File: f, Verdict: media.Decide(f.Info, f.Size, s.Rules), Name: titleOf(f), Label: label(f.Path), Codec: media.CodecName(f.Info.Codec),
+	plan := media.PlanTracks(f.Info, s.EnglishOnly)
+	r := Row{File: f, Verdict: media.Decide(f.Info, f.Size, s.Rules, plan), NoEnglish: plan.NoEnglish, Unlabelled: plan.Unsure, Tracks: plan.Text(), Name: titleOf(f), Label: label(f.Path), Codec: media.CodecName(f.Info.Codec),
 		Mbps: f.Info.VideoRate / 1e6, Settled: f.FirstSeen <= settle, JobID: open[f.Path]}
 	if f.Info.Width > 0 {
 		r.Res = media.Res(f.Info.Width, f.Info.Height)
@@ -339,16 +357,32 @@ func makeRow(f store.File, s store.Settings, open map[string]int, done map[strin
 		snd = append(snd, media.AudioName(x))
 	}
 	r.Sound = strings.Join(snd, ", ")
+	r.NoSubs = f.Info.Err == "" && !f.SideSub && !media.HasEnglishSubs(f.Info) && !media.UnlabelledSubs(f.Info)
+	// An unwanted conversion can still have its extra tracks removed.
+	leave := func(action, why string) {
+		if v := media.TidyOnly(f.Info, f.Size, plan); v.Action == media.Tidy {
+			r.Action, r.Reason, r.EstSize = v.Action, v.Reason, v.EstSize
+			return
+		}
+		r.Action, r.Reason, r.EstSize = action, why, f.Size
+	}
 	if r.Action == media.Convert && done[titleKey(f.App, f.ArrID, r.Label, f.Path)] {
-		r.Action, r.EstSize = media.Look, f.Size
-		r.Reason = "This came back after it was converted. It's left alone so it can't go round in circles"
+		leave(media.Look, "This came back after it was converted. It's left alone so it can't go round in circles")
 	}
 	if k, ok := marks[f.Path]; ok {
 		if k.Never {
 			r.Action, r.Reason, r.Never, r.EstSize = media.Leave, "You said never touch this", true, f.Size
-		} else if r.Action == media.Convert && k.Size == f.Size && k.Mtime == f.Mtime {
-			r.Action, r.Reason, r.EstSize = media.Leave, k.Reason, f.Size
+		} else if k.Size == f.Size && k.Mtime == f.Mtime {
+			if r.Action == media.Convert && !k.Whole {
+				leave(media.Leave, k.Reason)
+			} else if r.Action == media.Convert || r.Action == media.Tidy && (k.Whole || k.Tidy) {
+				r.Action, r.Reason, r.EstSize = media.Leave, k.Reason, f.Size
+			}
 		}
+	}
+	if s.EnglishOnly && r.NoEnglish && !r.Never && f.Info.Err == "" && (f.Lang == "" || strings.EqualFold(f.Lang, "english")) {
+		r.Action, r.EstSize = media.Look, f.Size
+		r.Reason = "There's no English sound in this"
 	}
 	r.Saving = max(f.Size-r.EstSize, 0)
 	return r

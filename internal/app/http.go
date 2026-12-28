@@ -33,6 +33,7 @@ func (a *App) Handler(static fs.FS) http.Handler {
 	own("GET /api/v1/library", a.hLibrary)
 	own("GET /api/v1/file", a.hFile)
 	own("POST /api/v1/file/never", a.hNever)
+	own("POST /api/v1/file/find", a.hFind)
 	own("POST /api/v1/scan", a.hScan)
 	own("DELETE /api/v1/scan", a.hScanStop)
 	own("GET /api/v1/jobs", a.hJobs)

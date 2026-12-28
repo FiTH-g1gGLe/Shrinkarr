@@ -98,6 +98,13 @@ func (a *App) swap(ctx context.Context, j *store.Job) error {
 	if !arr.SamePath(j.Final, j.Path) && exists(j.Final) {
 		return errors.New("there's already another file called " + filepath.Base(j.Final) + " next to it")
 	}
+	if p := a.Plex(); p != nil {
+		k, err := a.plexKey(ctx, p, j.Path)
+		if err != nil {
+			return waitFor("Waiting for Plex: %v", err)
+		}
+		j.InPlex = k != ""
+	}
 	dir, err := place(j.Root)
 	if err != nil {
 		return err
@@ -111,7 +118,9 @@ func (a *App) swap(ctx context.Context, j *store.Job) error {
 		return errors.New("the holding folder already has a file with this name")
 	}
 	// Written down (and on disk) before anything moves: see recover().
-	if err := a.Store.UpdateJob(j.ID, func(x *store.Job) { x.Stage, x.Hold, x.OldGroup, x.Note = store.Swapping, j.Hold, j.OldGroup, "" }); err != nil {
+	if err := a.Store.UpdateJob(j.ID, func(x *store.Job) {
+		x.Stage, x.Hold, x.OldGroup, x.InPlex, x.Note = store.Swapping, j.Hold, j.OldGroup, j.InPlex, ""
+	}); err != nil {
 		return err
 	}
 	if err := os.Rename(j.Path, j.Hold); err != nil {
@@ -133,16 +142,24 @@ func (a *App) swap(ctx context.Context, j *store.Job) error {
 // swapped records a finished swap.
 func (a *App) swapped(j *store.Job) error {
 	s := a.Store.Settings()
+	keep, kept := time.Duration(s.HoldDays)*24*time.Hour, fmt.Sprintf("The original is kept for %d days.", s.HoldDays)
+	if s.DeleteNow && !j.Foreign { // still held until Radarr, Sonarr and Plex agree
+		keep, kept = 0, "The original goes as soon as your other apps have seen the new file."
+	}
 	if err := a.Store.UpdateJob(j.ID, func(x *store.Job) {
-		x.Stage, x.Held, x.Notify, x.Ended, x.HoldUntil, x.Note = store.Done, true, true, time.Now(), time.Now().Add(time.Duration(s.HoldDays)*24*time.Hour), ""
+		x.Stage, x.Held, x.Notify, x.Ended, x.HoldUntil, x.Note = store.Done, true, true, time.Now(), time.Now().Add(keep), ""
 	}); err != nil {
 		return err
 	}
 	_ = os.Remove(filepath.Dir(j.Work))
 	a.relist(j.Path, j.Final)
 	a.logf("job %d: swapped in %s (%s → %s)", j.ID, j.Final, human(j.Size), human(j.NewSize))
-	a.Store.Event("fix", "Shrunk "+strings.TrimSpace(j.Title+" "+j.Label), human(j.Size)+" → "+human(j.NewSize))
-	a.tell("Shrunk "+j.Title+" "+j.Label, fmt.Sprintf("%s → %s. The original is kept for %d days.", human(j.Size), human(j.NewSize), s.HoldDays), notify.Good)
+	verb := "Shrunk "
+	if j.Tidy {
+		verb = "Tidied "
+	}
+	a.Store.Event("fix", verb+strings.TrimSpace(j.Title+" "+j.Label), human(j.Size)+" → "+human(j.NewSize))
+	a.tell(verb+j.Title+" "+j.Label, fmt.Sprintf("%s → %s. %s", human(j.Size), human(j.NewSize), kept), notify.Good)
 	return nil
 }
 
@@ -203,6 +220,9 @@ func (a *App) finishNotice(id int) {
 	a.notified[id] = time.Now().Add(3 * time.Minute)
 	a.mu.Unlock()
 	path, group := j.Final, arr.Group
+	if j.Tidy { // still the same release, so upgrades carry on as normal
+		group = j.OldGroup
+	}
 	if j.Stage == store.Undone {
 		path, group = j.Path, j.OldGroup
 	}
@@ -218,6 +238,12 @@ func (a *App) finishNotice(id int) {
 	if p := a.Plex(); p != nil {
 		if err := a.tellPlex(a.ctx, path); err != nil {
 			warning = strings.TrimSpace(warning + " " + err.Error())
+		} else if j.InPlex {
+			if st, err := os.Stat(path); err == nil {
+				if seen, err := a.plexSees(a.ctx, path, st.Size()); err != nil || !seen {
+					warning = strings.TrimSpace(warning + " " + errPlexLate.Error())
+				}
+			}
 		}
 	}
 	if a.ctx.Err() != nil {
@@ -226,6 +252,9 @@ func (a *App) finishNotice(id int) {
 	_ = a.Store.UpdateJob(id, func(x *store.Job) { x.Notify, x.Warning = warning != "", sentence(warning) })
 	if warning != "" && j.Warning == "" {
 		a.logf("job %d: %s (will try again)", id, warning)
+	}
+	if warning == "" {
+		a.dropDue()
 	}
 }
 
@@ -246,6 +275,9 @@ func (a *App) tellArr(ctx context.Context, j *store.Job, path, group string) err
 	}
 	if st, err := os.Stat(path); err == nil && st.Size() != f.Size {
 		return fmt.Errorf("%s still shows the old size", c.Name)
+	}
+	if j.Tidy && group == "" {
+		return nil
 	}
 	return c.SetGroup(ctx, f.ID, group)
 }
@@ -324,6 +356,10 @@ func (a *App) undone(j *store.Job) error {
 func (a *App) cleanHeld() {
 	a.swapMu.Lock()
 	defer a.swapMu.Unlock()
+	a.dropDue()
+}
+
+func (a *App) dropDue() {
 	for _, j := range a.jobs(func(j *store.Job) bool {
 		return j.Stage == store.Done && j.Held && !j.Notify && time.Now().After(j.HoldUntil)
 	}) {

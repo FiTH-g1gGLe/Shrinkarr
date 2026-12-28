@@ -51,6 +51,8 @@ type App struct {
 	scan     ScanStatus
 	stopScan context.CancelFunc
 	pins     map[int]time.Time
+	plexMu   sync.Mutex
+	index    plexIndex
 	swapMu   sync.Mutex // one swap, undo or clean-up at a time
 }
 
@@ -92,6 +94,8 @@ func (a *App) Start() error {
 	a.every(10*time.Second, a.watch)
 	a.every(5*time.Minute, a.keepProtected)
 	a.every(time.Hour, a.cleanHeld)
+	a.every(5*time.Minute, a.fetchSubs)
+	a.every(time.Hour, a.findEnglish)
 	a.every(time.Hour, func() {
 		if s := a.Store.Settings(); s.SetupComplete && len(s.Folders) > 0 {
 			_ = a.StartScan()

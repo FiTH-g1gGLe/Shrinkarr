@@ -55,14 +55,13 @@ func Res(w, h int) string {
 }
 
 // NeedsDolby is true when no sound track is one any TV can play directly.
-func NeedsDolby(in Info) bool {
-	for _, a := range in.Audio {
-		switch a.Codec {
-		case "ac3", "eac3", "aac", "mp3":
+func NeedsDolby(l []Audio) bool {
+	for _, a := range l {
+		if tvFriendly(a) {
 			return false
 		}
 	}
-	return len(in.Audio) > 0
+	return len(l) > 0
 }
 
 // Floor is the lowest picture bitrate we'll ever go to, whatever the score says.
@@ -74,13 +73,35 @@ func Floor(in Info) float64 {
 	return f
 }
 
-func Decide(in Info, size int64, r Rules) Verdict {
+// Decide says what to do with a file. Savings from dropping sound tracks are
+// kept apart, so they never make a pointless conversion look worthwhile.
+func Decide(in Info, size int64, r Rules, p Plan) Verdict {
+	v := decide(in, size, r, p)
+	if v.Action == Convert {
+		v.EstSize = max(v.EstSize-p.Drops(in.Duration), size/50)
+	} else if t := TidyOnly(in, size, p); t.Action == Tidy {
+		t.NeedsDolby = v.NeedsDolby
+		return t
+	}
+	return v
+}
+
+// TidyOnly is the verdict when the picture is staying as it is.
+func TidyOnly(in Info, size int64, p Plan) Verdict {
+	// Copying Dolby Vision isn't proven safe, so those are left whole.
+	if in.Err != "" || in.HDR == "Dolby Vision" || in.Tidied || !p.Work() {
+		return Verdict{Action: Leave, EstSize: size}
+	}
+	return Verdict{Action: Tidy, EstSize: max(size-p.Drops(in.Duration), size/50), Reason: p.Text() + ". The picture stays as it is"}
+}
+
+func decide(in Info, size int64, r Rules, p Plan) Verdict {
 	v := Verdict{Action: Leave, EstSize: size}
 	if in.Err != "" {
 		v.Action, v.Reason = Look, in.Err
 		return v
 	}
-	v.NeedsDolby = NeedsDolby(in)
+	v.NeedsDolby = NeedsDolby(p.Audio)
 	res := Res(in.Width, in.Height)
 	switch {
 	case in.Ours:
@@ -121,7 +142,7 @@ func Decide(in Info, size int64, r Rules) Verdict {
 		est += DolbyRate * in.Duration / 8
 	}
 	est = max(est, newRate*in.Duration/8)
-	save := (1 - est/float64(size)) * 100
+	save := (1 - est/float64(size)) * 100 // the picture alone has to be worth it
 	if save < r.MinSavePct {
 		v.Reason = fmt.Sprintf("Would only save about %.0f%%", max(save, 0))
 		return v

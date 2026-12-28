@@ -59,6 +59,7 @@ func newRig(t *testing.T, ext string) *rig {
 	r.a = New(st, log.New(io.Discard, "", 0), tl)
 	r.a.intel = "none here"
 	r.a.set(func(s *store.Settings) error {
+		s.DeleteNow = false
 		s.SetupComplete, s.Folders, s.MinFreeGB, s.SettleDays = true, []string{lib}, 0, 0
 		s.Radarr = store.Arr{Enabled: true, URL: r.arr.srv.URL, APIKey: "key"}
 		s.Plex = store.Plex{URL: r.plex.srv.URL, Token: "tok", ServerName: "Bert"}
@@ -374,5 +375,149 @@ func TestSignIn(t *testing.T) {
 	raw, _ := os.ReadFile(filepath.Join(st.Dir(), "shrinkarr.json"))
 	if bytes.Contains(raw, []byte("secret-key")) || bytes.Contains(raw, []byte("long enough")) || bytes.Contains(raw, []byte(ck.Value)) {
 		t.Error("a secret is saved in plain text")
+	}
+}
+
+func (r *rig) again() { // let anything that's waiting try now
+	r.a.mu.Lock()
+	r.a.notified, r.a.retry = map[int]time.Time{}, map[int]time.Time{}
+	r.a.mu.Unlock()
+	r.a.tidy()
+}
+
+// Straight-away deletion still waits until every app has seen the new file.
+func TestDeleteStraightAway(t *testing.T) {
+	r := newRig(t, ".mkv")
+	r.plex.items, r.plex.stale = true, true
+	r.a.Radarr().Protect(context.Background())
+	r.a.set(func(s *store.Settings) error { s.Review, s.Protect, s.DeleteNow = false, true, true; return nil })
+	j := r.convert()
+	if j.Stage != store.Done || !j.InPlex || !j.Held || !same(j.Hold, master) || j.Warning == "" {
+		t.Fatalf("should wait for Plex: %+v", j)
+	}
+	r.a.cleanHeld()
+	if !same(j.Hold, master) {
+		t.Fatal("deleted before Plex had the new file")
+	}
+	r.plex.stale = false
+	r.again()
+	if j = r.a.Store.Job(j.ID); j.Held || j.Warning != "" || exists(j.Hold) || !exists(j.Final) {
+		t.Fatalf("not deleted: %+v", j)
+	}
+}
+
+func (r *rig) film2(args ...string) []byte {
+	r.t.Helper()
+	os.Remove(r.film)
+	if o, err := exec.Command(r.a.Tools.FFmpeg, append(append([]string{"-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=24:d=5", "-f", "lavfi", "-i", "sine=300:d=5", "-f", "lavfi", "-i", "sine=600:d=5",
+		"-c:v", "libx264", "-crf", "30", "-c:a", "ac3"}, args...), r.film)...).CombinedOutput(); err != nil {
+		r.t.Fatalf("%v %s", err, o)
+	}
+	r.scan()
+	b, _ := os.ReadFile(r.film)
+	return b
+}
+
+func TestTidyJob(t *testing.T) {
+	r := newRig(t, ".mkv")
+	r.arr.lang = "English"
+	r.a.Radarr().Protect(context.Background())
+	r.a.set(func(s *store.Settings) error {
+		s.Review, s.Protect, s.DeleteNow = false, true, true
+		s.Rules = media.DefaultRules()
+		return nil
+	})
+	orig := r.film2("-map", "0", "-map", "1", "-map", "2", "-metadata:s:a:0", "language=fre", "-metadata:s:a:1", "language=eng")
+	if x := r.a.rows()[0]; x.Action != media.Tidy || x.Tracks != "Removes 1 extra sound track" || len(r.a.candidates()) != 1 {
+		t.Fatalf("%+v", x)
+	}
+	j := r.convert()
+	if j.Stage != store.Done || !j.Tidy || j.Foreign || j.Held || same(j.Final, orig) || r.arr.file["releaseGroup"] != "FraMeSToR" {
+		t.Fatalf("%+v %v", j, r.arr.file)
+	}
+	r.scan()
+	if x := r.a.rows()[0]; x.Action != media.Leave || len(x.Info.Audio) != 1 || x.Info.Audio[0].Lang != "eng" || x.Info.Codec != "h264" {
+		t.Fatalf("%+v", x)
+	}
+	if r.a.converted() != 0 {
+		t.Error("tidying counted towards automatic mode")
+	}
+	// A foreign film losing its own language keeps its original for the full time.
+	r.arr.lang = "French"
+	r.film2("-map", "0", "-map", "1", "-map", "2", "-metadata:s:a:0", "language=fre", "-metadata:s:a:1", "language=eng")
+	if j = r.convert(); !j.Tidy || !j.Foreign || !j.Held || !exists(j.Hold) || time.Until(j.HoldUntil) < 13*24*time.Hour {
+		t.Fatalf("%+v", j)
+	}
+}
+
+// When a conversion isn't worth it, the extra tracks still go.
+func TestConvertBecomesTidy(t *testing.T) {
+	r := newRig(t, ".mkv")
+	r.a.Radarr().Protect(context.Background())
+	r.a.set(func(s *store.Settings) error {
+		s.Protect = true
+		s.Rules.MinDetail = 101 // nothing can pass
+		return nil
+	})
+	r.film2("-crf", "3", "-map", "0", "-map", "1", "-map", "2", "-metadata:s:a:0", "language=fre", "-metadata:s:a:1", "language=eng")
+	if x := r.a.rows()[0]; x.Action != media.Convert {
+		t.Fatalf("%+v", x)
+	}
+	if j := r.convert(); !j.Tidy || j.Stage != store.Review {
+		t.Fatalf("%+v", j)
+	}
+}
+
+func TestMissingEnglish(t *testing.T) {
+	r := newRig(t, ".mkv")
+	r.plex.items = true
+	r.a.set(func(s *store.Settings) error { s.Rules = media.DefaultRules(); return nil })
+	r.arr.lang = "English"
+	r.film2("-map", "0", "-map", "1", "-metadata:s:a:0", "language=ger")
+	x := r.a.rows()[0]
+	if x.Action != media.Look || !x.NoEnglish || !x.NoSubs || len(r.a.candidates()) != 0 {
+		t.Fatalf("%+v", x)
+	}
+	searches := func() (n int) {
+		for _, c := range r.arr.commands {
+			if c == "MoviesSearch" {
+				n++
+			}
+		}
+		return
+	}
+	r.a.findEnglish()
+	r.a.findEnglish()
+	if searches() != 1 {
+		t.Fatalf("asked Radarr %d times", searches())
+	}
+	// A foreign film is fine as it is, but could do with subtitles.
+	r.arr.lang = "German"
+	r.scan()
+	r.a.Store.Update(func(m *store.Main) error { m.CopyAsks = map[string]store.Ask{}; return nil })
+	r.a.findEnglish()
+	if x = r.a.rows()[0]; searches() != 1 || x.Action != media.Leave {
+		t.Fatalf("%+v", x)
+	}
+	r.a.fetchSubs()
+	r.a.fetchSubs()
+	if len(r.plex.got) != 1 || r.plex.got[0] != "/exact" || r.a.rows()[0].NoSubs {
+		t.Fatalf("%v %+v", r.plex.got, r.a.rows()[0])
+	}
+	// Nothing found, or subtitles already there: say so, and don't download.
+	for _, c := range []func(){func() { r.plex.noneFound = true }, func() { r.plex.hasSubs = true }} {
+		c()
+		if note, err := r.a.getSubs(context.Background(), r.a.rows()[0]); err != nil || len(r.plex.got) != 1 || note == "" {
+			t.Fatal(note, err)
+		}
+	}
+}
+
+func TestSideSubs(t *testing.T) {
+	for n, want := range map[string]bool{"Film (2020).srt": true, "Film (2020).en.srt": true, "film (2020).ENG.sdh.srt": true, "Film (2020).fr.srt": false,
+		"Film (2020).en.forced.srt": false, "Film (2020) Extra.srt": false, "Other.srt": false} {
+		if sideSubs("/x/Film (2020).mkv", []string{n}) != want {
+			t.Error(n)
+		}
 	}
 }
