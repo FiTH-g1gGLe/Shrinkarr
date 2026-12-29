@@ -764,3 +764,30 @@ func TestUpdateWaits(t *testing.T) {
 		t.Fatal("still waiting")
 	}
 }
+
+// Radarr saying no: say why, keep the original, and don't nag for ever.
+func TestArrRefuses(t *testing.T) {
+	r := newRig(t, ".mkv")
+	r.plex.items, r.plex.hasSubs = true, true // a downloaded subtitle comes with a score in quotes
+	r.a.Radarr().Protect(context.Background())
+	r.a.set(func(s *store.Settings) error { s.Review, s.Protect, s.DeleteNow = false, true, true; return nil })
+	r.arr.refuses = "Not an upgrade."
+	j := r.convert()
+	if !j.Held || j.Warning != "Radarr won't list the new file: Not an upgrade" {
+		t.Fatalf("%+v", j)
+	}
+	r.act(j.ID, "delete-original")
+	r.a.Store.UpdateJob(j.ID, func(x *store.Job) { x.Ended = time.Now().Add(-25 * time.Hour) })
+	r.again()
+	if j = r.a.Store.Job(j.ID); j.Notify || len(r.a.problems()) != 0 {
+		t.Fatalf("still nagging: %+v", j)
+	}
+	// A file Radarr never listed has nothing to wait for.
+	r2 := newRig(t, ".mkv")
+	r2.a.Radarr().Protect(context.Background())
+	r2.a.set(func(s *store.Settings) error { s.Review, s.Protect, s.DeleteNow = false, true, true; return nil })
+	r2.arr.refuses, r2.arr.file = "Unknown", nil
+	if j := r2.convert(); j.Held || j.Warning != "" {
+		t.Fatalf("%+v", j)
+	}
+}

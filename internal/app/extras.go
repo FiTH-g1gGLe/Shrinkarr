@@ -150,11 +150,19 @@ func (a *App) fetchSubs() {
 		}
 		return l[i].Path < l[j].Path
 	})
-	for _, r := range l[:min(left, len(l))] {
+	bad := 0
+	for _, r := range l {
+		if left <= 0 {
+			return
+		}
 		if _, err := a.getSubs(a.ctx, r); err != nil {
 			a.logf("subtitles for %s: %v", r.Path, err)
-			return // Plex is having a moment: try again next time
+			if bad++; bad == 3 {
+				return // Plex is having a moment: try again next time
+			}
+			continue // one awkward file mustn't hold up the rest
 		}
+		left--
 	}
 }
 

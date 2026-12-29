@@ -141,8 +141,9 @@ type Job struct {
 	Poster   string    `json:"poster,omitempty"`
 	App      string    `json:"app,omitempty"`
 	ArrID    int       `json:"arrId,omitempty"`
-	Lang     string    `json:"lang,omitempty"`   // the title's own language
-	InPlex   bool      `json:"inPlex,omitempty"` // Plex had the original
+	Lang     string    `json:"lang,omitempty"`     // the title's own language
+	InPlex   bool      `json:"inPlex,omitempty"`   // Plex had the original
+	NotInArr bool      `json:"notInArr,omitempty"` // Radarr or Sonarr didn't list the original
 	OldGroup string    `json:"oldGroup,omitempty"`
 	Manual   bool      `json:"manual"`
 	Stage    string    `json:"stage"`

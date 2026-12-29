@@ -116,7 +116,7 @@ func (t *Tools) Convert(ctx context.Context, h *Holder, src, dst string, in Info
 }
 
 // match compares the new file's make-up with what was planned.
-func match(n, old Info, p Plan, audio int, codec string) error {
+func (t *Tools) match(ctx context.Context, src, dst string, n, old Info, p Plan, audio int, codec string) error {
 	switch {
 	case n.Err != "":
 		return errors.New("the new file can't be read")
@@ -138,7 +138,7 @@ func match(n, old Info, p Plan, audio int, codec string) error {
 		if y.Codec != x.Codec || y.Channels != x.Channels || !unlabelled(x.Lang) && y.Lang != x.Lang {
 			return errors.New("the wrong sound track was kept")
 		}
-		if d := (y.Start - n.Start) - (x.Start - old.Start); math.Abs(d) > 0.15 {
+		if d := (y.Start - n.Start) - (x.Start - old.Start); math.Abs(d) > 0.15 && !t.inSync(ctx, src, dst, old, n, x, y, codec == old.Codec) {
 			return fmt.Errorf("the sound moved by %.2fs against the picture", d)
 		}
 	}
@@ -149,10 +149,13 @@ func match(n, old Info, p Plan, audio int, codec string) error {
 // the container stores them differently, it plays the whole file instead.
 func (t *Tools) CheckTidy(ctx context.Context, h *Holder, src, dst string, size int64, old Info, p Plan, progress func(float64)) (Info, error) {
 	n := t.Probe(ctx, dst, size)
+	if n.Err == "" {
+		n.Duration = t.Length(ctx, dst, n)
+	}
 	if ctx.Err() != nil {
 		return n, ctx.Err()
 	}
-	if err := match(n, old, p, len(p.Audio), old.Codec); err != nil {
+	if err := t.match(ctx, src, dst, n, old, p, len(p.Audio), old.Codec); err != nil {
 		return n, err
 	}
 	if !n.Tidied {
@@ -166,8 +169,11 @@ func (t *Tools) CheckTidy(ctx context.Context, h *Holder, src, dst string, size 
 }
 
 // Check plays the whole new file through and compares it with the original.
-func (t *Tools) Check(ctx context.Context, h *Holder, dst string, size int64, old Info, p Plan, frames int64, progress func(float64)) (Info, error) {
+func (t *Tools) Check(ctx context.Context, h *Holder, src, dst string, size int64, old Info, p Plan, frames int64, progress func(float64)) (Info, error) {
 	n := t.Probe(ctx, dst, size)
+	if n.Err == "" {
+		n.Duration = t.Length(ctx, dst, n)
+	}
 	if ctx.Err() != nil {
 		return n, ctx.Err()
 	}
@@ -175,7 +181,7 @@ func (t *Tools) Check(ctx context.Context, h *Holder, dst string, size int64, ol
 	if NeedsDolby(p.Audio) {
 		audio++
 	}
-	if err := match(n, old, p, audio, "hevc"); err != nil {
+	if err := t.match(ctx, src, dst, n, old, p, audio, "hevc"); err != nil {
 		return n, err
 	}
 	if !n.Ours {

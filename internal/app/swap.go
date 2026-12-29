@@ -95,6 +95,8 @@ func (a *App) swap(ctx context.Context, j *store.Job) error {
 			return waitFor("Waiting for %s: %v", c.Name, err)
 		} else if f != nil {
 			j.OldGroup = f.Group
+		} else {
+			j.NotInArr = true
 		}
 	}
 	if !arr.SamePath(j.Final, j.Path) && exists(j.Final) {
@@ -121,7 +123,7 @@ func (a *App) swap(ctx context.Context, j *store.Job) error {
 	}
 	// Written down (and on disk) before anything moves: see recover().
 	if err := a.Store.UpdateJob(j.ID, func(x *store.Job) {
-		x.Stage, x.Hold, x.OldGroup, x.InPlex, x.Note = store.Swapping, j.Hold, j.OldGroup, j.InPlex, ""
+		x.Stage, x.Hold, x.OldGroup, x.InPlex, x.NotInArr, x.Note = store.Swapping, j.Hold, j.OldGroup, j.InPlex, j.NotInArr, ""
 	}); err != nil {
 		return err
 	}
@@ -221,7 +223,14 @@ func (a *App) finishNotice(id int) {
 		return
 	}
 	a.mu.Lock()
-	a.notified[id] = time.Now().Add(3 * time.Minute)
+	gap := 3 * time.Minute // often at first, then now and again
+	switch age := time.Since(j.Ended); {
+	case age > 24*time.Hour:
+		gap = 6 * time.Hour
+	case age > time.Hour:
+		gap = 30 * time.Minute
+	}
+	a.notified[id] = time.Now().Add(gap)
 	a.mu.Unlock()
 	path, group := j.Final, arr.Group
 	if j.Tidy { // still the same release, so upgrades carry on as normal
@@ -244,13 +253,21 @@ func (a *App) finishNotice(id int) {
 			warning = strings.TrimSpace(warning + " " + err.Error())
 		} else if j.InPlex {
 			if st, err := os.Stat(path); err == nil {
-				if seen, err := a.plexSees(a.ctx, path, st.Size()); err != nil || !seen {
+				if seen, err := a.plexSees(a.ctx, path, st.Size()); err != nil {
+					a.logf("job %d: asking Plex about %s: %v", id, path, err)
+					warning = strings.TrimSpace(warning + " Couldn't check with Plex")
+				} else if !seen {
 					warning = strings.TrimSpace(warning + " " + errPlexLate.Error())
 				}
 			}
 		}
 	}
 	if a.ctx.Err() != nil {
+		return
+	}
+	if warning != "" && !j.Held && time.Since(j.Ended) > 24*time.Hour {
+		// Nothing depends on the answer any more: the original has gone.
+		_ = a.Store.UpdateJob(id, func(x *store.Job) { x.Notify, x.Warning = false, sentence(warning)+". The file itself is fine" })
 		return
 	}
 	_ = a.Store.UpdateJob(id, func(x *store.Job) { x.Notify, x.Warning = warning != "", sentence(warning) })
@@ -275,6 +292,12 @@ func (a *App) tellArr(ctx context.Context, j *store.Job, path, group string) err
 		return err
 	}
 	if f == nil {
+		if j.NotInArr { // it never knew about this file, so there's nothing to wait for
+			return nil
+		}
+		if why := c.WhyNot(ctx, j.ArrID, path); why != "" {
+			return fmt.Errorf("%s won't list the new file: %s", c.Name, strings.TrimRight(why, ". "))
+		}
 		return fmt.Errorf("%s hasn't picked up the new file yet", c.Name)
 	}
 	if st, err := os.Stat(path); err == nil && st.Size() != f.Size {

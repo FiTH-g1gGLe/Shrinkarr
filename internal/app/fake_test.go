@@ -24,6 +24,7 @@ type fakeArr struct {
 	busy     bool
 	rescans  int
 	noEditor bool
+	refuses  string // why it won't list a changed file
 	lang     string
 	commands []string
 }
@@ -37,6 +38,12 @@ func newFakeArr(t *testing.T, dir string) *fakeArr {
 }
 
 func (f *fakeArr) rescan() {
+	if f.refuses != "" && f.file != nil {
+		if st, err := os.Stat(f.file["path"].(string)); err != nil || float64(st.Size()) != f.file["size"] {
+			f.file = nil
+		}
+		return
+	}
 	m, _ := filepath.Glob(filepath.Join(f.dir, "*.m*"))
 	if len(m) == 0 {
 		f.file = nil
@@ -74,6 +81,9 @@ func (f *fakeArr) serve(w http.ResponseWriter, r *http.Request) {
 			rec = append(rec, map[string]any{"movieId": 5})
 		}
 		out(map[string]any{"records": rec})
+	case p == "/manualimport":
+		m, _ := filepath.Glob(filepath.Join(r.URL.Query().Get("folder"), "*.m*"))
+		out([]any{map[string]any{"path": m[0], "rejections": []any{map[string]any{"reason": f.refuses}}}})
 	case p == "/moviefile" && r.Method == "GET":
 		if f.file == nil {
 			out([]any{})
@@ -147,7 +157,7 @@ func (f *fakePlex) item() map[string]any {
 		part["size"] = 1
 	}
 	if f.hasSubs {
-		part["Stream"] = []any{map[string]any{"streamType": 3, "languageCode": "eng"}}
+		part["Stream"] = []any{map[string]any{"streamType": 3, "languageCode": "eng", "score": "0.97"}}
 	}
 	return map[string]any{"ratingKey": "42", "title": "Test Film", "Media": []any{map[string]any{"Part": []any{part}}}}
 }
@@ -177,7 +187,7 @@ func newFakePlex(t *testing.T, root string) *fakePlex {
 			f.got = append(f.got, r.URL.Query().Get("key"))
 			return
 		case r.URL.Path == "/library/metadata/42/subtitles" && !f.noneFound:
-			mc["Stream"] = []any{map[string]any{"streamType": 3, "key": "/popular", "languageCode": "eng", "score": 900},
+			mc["Stream"] = []any{map[string]any{"streamType": 3, "key": "/popular", "languageCode": "eng", "score": "900.5"},
 				map[string]any{"streamType": 3, "key": "/exact", "languageCode": "eng", "score": 5, "perfectMatch": "1"},
 				map[string]any{"streamType": 3, "key": "/french", "languageCode": "fre", "score": 9000}}
 		case strings.HasSuffix(r.URL.Path, "/refresh"):

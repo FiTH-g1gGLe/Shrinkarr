@@ -440,6 +440,7 @@ func (a *App) convert(ctx context.Context, j *store.Job) error {
 			return err
 		}
 	}
+	j.Info.Duration = a.Tools.Length(ctx, j.Path, j.Info)
 	plan := media.PlanTracks(j.Info, s.EnglishOnly)
 	drops := plan.Drops(j.Info.Duration)
 	dir, err := place(j.Root)
@@ -515,7 +516,7 @@ func (a *App) convert(ctx context.Context, j *store.Job) error {
 			return leave(fmt.Sprintf("It only came out %.0f%% smaller", max(pct, 0)))
 		}
 		p = a.stage(j, store.Checking)
-		now, err := a.Tools.Check(ctx, &a.hold, j.Work, st.Size(), j.Info, plan, frames, func(x float64) { p(x * 0.8) })
+		now, err := a.Tools.Check(ctx, &a.hold, j.Path, j.Work, st.Size(), j.Info, plan, frames, func(x float64) { p(x * 0.8) })
 		if err != nil {
 			return err
 		}

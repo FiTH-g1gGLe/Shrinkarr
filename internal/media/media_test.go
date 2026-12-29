@@ -3,6 +3,7 @@ package media
 import (
 	"context"
 	"errors"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -86,7 +87,7 @@ func TestConvertRealFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	nst, _ := os.Stat(dst)
-	n, err := tl.Check(ctx, h, dst, nst.Size(), in, PlanTracks(in, true), frames, func(float64) {})
+	n, err := tl.Check(ctx, h, src, dst, nst.Size(), in, PlanTracks(in, true), frames, func(float64) {})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +97,7 @@ func TestConvertRealFile(t *testing.T) {
 	// A cut-off file must fail the check.
 	b, _ := os.ReadFile(dst)
 	os.WriteFile(dst, b[:len(b)*2/3], 0o644)
-	if _, err := tl.Check(ctx, h, dst, int64(len(b)*2/3), in, PlanTracks(in, true), frames, func(float64) {}); err == nil {
+	if _, err := tl.Check(ctx, h, src, dst, int64(len(b)*2/3), in, PlanTracks(in, true), frames, func(float64) {}); err == nil {
 		t.Fatal("a damaged file passed")
 	}
 	// Impossible targets leave the film alone, with a reason.
@@ -273,5 +274,50 @@ func TestCompareFinished(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// A subtitle that runs past the end makes a file look longer than it is, and
+// start times are only estimates. Neither is damage.
+func TestOddTimings(t *testing.T) {
+	tl := testTools(t)
+	dir, ctx, h := t.TempDir(), context.Background(), &Holder{}
+	srt := filepath.Join(dir, "a.srt")
+	os.WriteFile(srt, []byte("1\n00:00:01,000 --> 00:00:03,000\nHello\n\n2\n00:00:50,000 --> 00:01:10,000\nLate\n"), 0o644)
+	src, dst := filepath.Join(dir, "in.mkv"), filepath.Join(dir, "out.mkv")
+	if o, err := exec.Command(tl.FFmpeg, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=24:d=30", "-f", "lavfi", "-i", "anoisesrc=d=30:a=0.2", "-i", srt, "-map", "0", "-map", "1", "-map", "1", "-map", "2",
+		"-c:v", "libx264", "-c:a", "ac3", "-metadata:s:a:0", "language=eng", "-metadata:s:a:1", "language=fre", "-metadata:s:s:0", "language=fre", src).CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, o)
+	}
+	st, _ := os.Stat(src)
+	in := tl.Probe(ctx, src, st.Size())
+	claimed := in.Duration
+	in.Duration = tl.Length(ctx, src, in)
+	if claimed < 60 || math.Abs(in.Duration-30) > 0.5 {
+		t.Fatalf("claims %.1f, really %.1f", claimed, in.Duration)
+	}
+	p := PlanTracks(in, true)
+	if err := tl.TidyFile(ctx, h, src, dst, in, p, func(float64) {}); err != nil {
+		t.Fatal(err)
+	}
+	nst, _ := os.Stat(dst)
+	if _, err := tl.CheckTidy(ctx, h, src, dst, nst.Size(), in, p, func(float64) {}); err != nil {
+		t.Fatal(err)
+	}
+	// A wrong estimate of where the sound starts is overruled...
+	odd, op := in, p
+	op.Audio = []Audio{p.Audio[0]}
+	op.Audio[0].Start += 2.6
+	if _, err := tl.CheckTidy(ctx, h, src, dst, nst.Size(), odd, op, func(float64) {}); err != nil {
+		t.Fatal(err)
+	}
+	// ...but sound that has really moved isn't.
+	late := filepath.Join(dir, "late.mkv")
+	if o, err := exec.Command(tl.FFmpeg, "-v", "error", "-y", "-i", dst, "-itsoffset", "1.5", "-i", dst, "-map", "0:v", "-map", "1:a", "-map_metadata", "0", "-c", "copy", late).CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, o)
+	}
+	lst, _ := os.Stat(late)
+	if _, err := tl.CheckTidy(ctx, h, src, late, lst.Size(), in, p, func(float64) {}); err == nil || !strings.Contains(err.Error(), "sound moved") {
+		t.Fatalf("late sound gave %v", err)
 	}
 }

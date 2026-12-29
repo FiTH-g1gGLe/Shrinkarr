@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -96,6 +98,38 @@ func (c *Client) FileAt(ctx context.Context, id int, path string) (*MediaFile, e
 		}
 	}
 	return nil, nil
+}
+
+// WhyNot asks why a file on disk isn't in the library: "" when it won't say.
+func (c *Client) WhyNot(ctx context.Context, id int, path string) string {
+	key := "movieId"
+	if c.Name == "Sonarr" {
+		key = "seriesId"
+	}
+	var l []struct {
+		Path       string `json:"path"`
+		Rejections []struct {
+			Reason string `json:"reason"`
+		} `json:"rejections"`
+	}
+	q := url.Values{"folder": {folderOf(path)}, key: {strconv.Itoa(id)}, "filterExistingFiles": {"false"}}
+	if c.GetJSON(ctx, "/manualimport?"+q.Encode(), &l) != nil {
+		return ""
+	}
+	for _, f := range l {
+		if SamePath(f.Path, path) && len(f.Rejections) > 0 {
+			return f.Rejections[0].Reason
+		}
+	}
+	return ""
+}
+
+// folderOf keeps Windows paths intact wherever this runs.
+func folderOf(p string) string {
+	if i := strings.LastIndexAny(p, `/\`); i > 0 {
+		return p[:i]
+	}
+	return p
 }
 
 // SetGroup labels one file with a release group.

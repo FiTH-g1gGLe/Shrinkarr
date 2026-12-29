@@ -697,19 +697,28 @@ func (f *flag) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
+// number reads Plex's numbers, which sometimes come in quotes.
+type number float64
+
+func (n *number) UnmarshalJSON(b []byte) error {
+	f, _ := strconv.ParseFloat(strings.Trim(string(b), `"`), 64)
+	*n = number(f)
+	return nil
+}
+
 // Stream is a track, or a subtitle Plex could download.
 type Stream struct {
-	Type     int     `json:"streamType"` // 3 = subtitles
-	Key      string  `json:"key"`
-	Codec    string  `json:"codec"`
-	Lang     string  `json:"languageCode"`
-	Tag      string  `json:"languageTag"`
-	Title    string  `json:"title"`
-	Forced   flag    `json:"forced"`
-	SDH      flag    `json:"hearingImpaired"`
-	Perfect  flag    `json:"perfectMatch"` // made for this exact file
-	Score    float64 `json:"score"`
-	Provider string  `json:"providerTitle"`
+	Type     int    `json:"streamType"` // 3 = subtitles
+	Key      string `json:"key"`
+	Codec    string `json:"codec"`
+	Lang     string `json:"languageCode"`
+	Tag      string `json:"languageTag"`
+	Title    string `json:"title"`
+	Forced   flag   `json:"forced"`
+	SDH      flag   `json:"hearingImpaired"`
+	Perfect  flag   `json:"perfectMatch"` // made for this exact file
+	Score    number `json:"score"`
+	Provider string `json:"providerTitle"`
 }
 
 func (s Stream) English() bool {
